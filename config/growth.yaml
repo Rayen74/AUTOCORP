@@ -1,0 +1,32 @@
+agent:
+  name: growth
+  description: Inbound lead qualification, quotation preparation, and outreach agent.
+  model:
+    provider: openai
+    name: gpt-4o-mini
+    temperature: 0.2
+
+qualification:
+  min_budget_usd: 1500
+  tiers:
+    starter:
+      min_budget_usd: 1500
+      unit_price_usd: 2500
+    growth:
+      min_budget_usd: 5000
+      unit_price_usd: 7500
+    enterprise:
+      min_budget_usd: 15000
+      unit_price_usd: 18000
+
+governance:
+  max_auto_quote_amount_usd: 10000
+  max_auto_discount_pct: 10
+  require_approval_for:
+    - send_email
+    - send_quotation
+    - grant_exception
+
+persistence:
+  state_dir: .data/state
+  audit_log_path: .data/audit.jsonl
