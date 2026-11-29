@@ -21,6 +21,18 @@ class BoardDecisionPayload(BaseModel):
     rationale: str = "Decision recorded via AUTOCORP Dashboard"
 
 
+class PolicyUpdatePayload(BaseModel):
+    policy_version: str
+    max_auto_quote_usd: str | None = None
+    max_auto_discount_pct: str | None = None
+    max_auto_refund_usd: str | None = None
+    max_auto_supplier_payment_usd: str | None = None
+    min_gross_margin_pct: str | None = None
+    board_high_value_threshold_usd: str | None = None
+    updated_by: str = "board-chair-1"
+    rationale: str = "Policy updated via Board HITL Center"
+
+
 class RuntimeManager:
     """Thread-safe holder for the active CompanyRuntime instance."""
 
@@ -205,6 +217,39 @@ def create_app(data_dir: str | Path = ".data/web_sim") -> FastAPI:
             rationale=payload.rationale,
         )
         return auth.model_dump(mode="json")
+
+    @app.get("/api/governance/policy")
+    def get_policy() -> dict[str, Any]:
+        rt = manager.get_runtime()
+        return {
+            "policy": rt.policy_matrix.model_dump(mode="json"),
+        }
+
+    @app.post("/api/governance/policy")
+    def update_policy(payload: PolicyUpdatePayload) -> dict[str, Any]:
+        from decimal import Decimal
+        rt = manager.get_runtime()
+        pm = rt.policy_matrix
+        pm.policy_version = payload.policy_version
+        if payload.max_auto_quote_usd is not None:
+            pm.max_auto_quote_usd = Decimal(payload.max_auto_quote_usd)
+        if payload.max_auto_discount_pct is not None:
+            pm.max_auto_discount_pct = Decimal(payload.max_auto_discount_pct)
+        if payload.max_auto_refund_usd is not None:
+            pm.max_auto_refund_usd = Decimal(payload.max_auto_refund_usd)
+        if payload.max_auto_supplier_payment_usd is not None:
+            pm.max_auto_supplier_payment_usd = Decimal(payload.max_auto_supplier_payment_usd)
+        if payload.min_gross_margin_pct is not None:
+            pm.min_gross_margin_pct = Decimal(payload.min_gross_margin_pct)
+        if payload.board_high_value_threshold_usd is not None:
+            pm.board_high_value_threshold_usd = Decimal(payload.board_high_value_threshold_usd)
+        rt.audit_logger.log(
+            agent=payload.updated_by,
+            action="update_policy_matrix",
+            status="approved",
+            details={"policy_version": pm.policy_version, "rationale": payload.rationale},
+        )
+        return {"status": "updated", "policy": pm.model_dump(mode="json")}
 
     @app.get("/api/events")
     def events() -> dict[str, Any]:

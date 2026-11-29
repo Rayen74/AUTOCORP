@@ -24,7 +24,7 @@ const NAV_ITEMS: { key: NavSection; label: string; icon: React.ComponentType<{ c
   { key: "finance", label: "Finance", icon: Landmark },
   { key: "bank", label: "Bank & Payments", icon: CreditCard },
   { key: "compliance", label: "Compliance", icon: ShieldCheck },
-  { key: "board", label: "Board", icon: UserCheck },
+  { key: "board", label: "Board (HITL)", icon: UserCheck },
   { key: "simulation", label: "Simulation", icon: PlayCircle },
   { key: "reports", label: "Reports", icon: FileBarChart2 },
   { key: "settings", label: "Settings", icon: Settings },

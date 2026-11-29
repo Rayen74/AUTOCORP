@@ -25,6 +25,7 @@ import {
 import { Sidebar } from "@/components/Sidebar";
 import { FinanceBarChart } from "@/components/Charts";
 import { AgentCardsSection } from "@/components/AgentCards";
+import { BoardCenter } from "@/components/BoardCenter";
 import { EmptyState, KpiCard, SectionCard, StatusBadge } from "@/components/ui";
 
 export default function DashboardPage() {
@@ -450,49 +451,13 @@ export default function DashboardPage() {
           )}
 
           {data && section === "board" && (
-            <SectionCard title="Board Approval Requests" subtitle="Single-use cryptographic authorization">
-              {gov.requests?.length ? (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="border-b border-slate-200 text-slate-500">
-                      <tr>
-                        <th className="py-2">Request ID</th>
-                        <th className="py-2">Agent</th>
-                        <th className="py-2">Action</th>
-                        <th className="py-2">Decision</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {gov.requests.map((r: any) => (
-                        <tr key={r.request_id}>
-                          <td className="py-2 font-mono">{r.request_id}</td>
-                          <td className="py-2">{r.agent_name}</td>
-                          <td className="py-2">{r.action_name}</td>
-                          <td className="py-2 space-x-2">
-                            <button
-                              disabled={busy}
-                              onClick={() => handleBoard(r.request_id, "approved")}
-                              className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
-                            >
-                              Approve
-                            </button>
-                            <button
-                              disabled={busy}
-                              onClick={() => handleBoard(r.request_id, "denied")}
-                              className="rounded bg-red-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-40"
-                            >
-                              Deny
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <EmptyState message="No Board approval requests pending." />
-              )}
-            </SectionCard>
+            <BoardCenter
+              governance={gov}
+              policy={data?.policy}
+              busy={busy}
+              onDecide={handleBoard}
+              onRefresh={loadData}
+            />
           )}
 
           {data && section === "simulation" && (

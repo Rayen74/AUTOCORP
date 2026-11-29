@@ -23,6 +23,7 @@ export interface AutocorpData {
   events: any;
   audit: any;
   agents: any;
+  policy: any;
 }
 
 async function fetchJson(path: string, init?: RequestInit) {
@@ -34,7 +35,7 @@ async function fetchJson(path: string, init?: RequestInit) {
 }
 
 export async function fetchAllAutocorpData(): Promise<AutocorpData> {
-  const [health, overview, finance, operations, governance, events, audit, agents] =
+  const [health, overview, finance, operations, governance, events, audit, agents, policy] =
     await Promise.all([
       fetchJson("/api/health"),
       fetchJson("/api/overview"),
@@ -44,8 +45,23 @@ export async function fetchAllAutocorpData(): Promise<AutocorpData> {
       fetchJson("/api/events"),
       fetchJson("/api/audit"),
       fetchJson("/api/agents"),
+      fetchJson("/api/governance/policy"),
     ]);
-  return { health, overview, finance, operations, governance, events, audit, agents };
+  return { health, overview, finance, operations, governance, events, audit, agents, policy };
+}
+
+export async function postPolicyUpdate(payload: {
+  policy_version: string;
+  max_auto_quote_usd?: string;
+  max_auto_discount_pct?: string;
+  updated_by?: string;
+  rationale?: string;
+}): Promise<any> {
+  return fetchJson("/api/governance/policy", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function postSimulationAction(
