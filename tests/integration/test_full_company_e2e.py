@@ -78,7 +78,21 @@ def test_growth_delivery_finance_full_lifecycle_and_blocked_unauthorized_op(tmp_
     assert f_inv["status"] == "invoiced"
     assert f_inv["invoice"]["total_amount"] == "9000.00"  # 7500 + 20% EU VAT
 
-    # 4. Finance & Compliance: reconcile simulated settled bank payment
+    # 4. Finance & Compliance: bind authoritative BankRail, record settlement, and reconcile
+    from agents.finance_compliance.tools.payment_tools import set_active_bank_rail
+    from simulation.adapters import BankRailAdapter
+    bank = BankRailAdapter()
+    bank.record_settlement(
+        transaction_ref="BANK-TX-9001",
+        direction="inbound",
+        amount="9000.00",
+        currency="USD",
+        sim_day=1,
+        party_id="L-COMPANY-1",
+        invoice_id=f_inv["invoice"]["invoice_id"],
+    )
+    set_active_bank_rail(bank)
+
     f_pay = finance.run(
         event_type="payment",
         workflow_id="wf-company-fin-pay",

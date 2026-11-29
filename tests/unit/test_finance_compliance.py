@@ -91,6 +91,30 @@ def test_payment_reconciliation_pending_mismatch_and_settled() -> None:
     assert r_pend["status"] == PaymentStatus.PENDING.value
     assert r_pend["balances"]["cash"] == "0.00"
 
+    # Bind authoritative BankRail for settled transactions
+    from agents.finance_compliance.tools.payment_tools import set_active_bank_rail
+    from simulation.adapters import BankRailAdapter
+    bank = BankRailAdapter()
+    bank.record_settlement(
+        transaction_ref="TX-MISMATCH",
+        direction="inbound",
+        amount="4500.00",
+        currency="USD",
+        sim_day=1,
+        party_id="C-100",
+        invoice_id=inv_id,
+    )
+    bank.record_settlement(
+        transaction_ref="TX-OK",
+        direction="inbound",
+        amount="5000.00",
+        currency="USD",
+        sim_day=1,
+        party_id="C-100",
+        invoice_id=inv_id,
+    )
+    set_active_bank_rail(bank)
+
     # Mismatched amount is held
     r_hold = agent.run(
         event_type="payment",
@@ -143,6 +167,20 @@ def test_refund_requires_valid_payment_limits_and_board_auth() -> None:
         jurisdiction="US",
     )
     inv_id = r_inv["invoice"]["invoice_id"]
+    from agents.finance_compliance.tools.payment_tools import set_active_bank_rail
+    from simulation.adapters import BankRailAdapter
+    bank = BankRailAdapter()
+    bank.record_settlement(
+        transaction_ref="TX-REF-1",
+        direction="inbound",
+        amount="5000.00",
+        currency="USD",
+        sim_day=1,
+        party_id="C-100",
+        invoice_id=inv_id,
+    )
+    set_active_bank_rail(bank)
+
     r_paid = agent.run(
         event_type="payment",
         bank_event={

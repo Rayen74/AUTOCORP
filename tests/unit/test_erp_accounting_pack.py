@@ -56,6 +56,20 @@ def test_erp_02_mismatched_payment_reference_held() -> None:
         jurisdiction="US",
     )
     inv_id = r_inv["invoice"]["invoice_id"]
+    from agents.finance_compliance.tools.payment_tools import set_active_bank_rail
+    from simulation.adapters import BankRailAdapter
+    bank = BankRailAdapter()
+    bank.record_settlement(
+        transaction_ref="TX-MISMATCH-ERP",
+        direction="inbound",
+        amount="1500.00",
+        currency="USD",
+        sim_day=1,
+        party_id="C-WRONG",
+        invoice_id=inv_id,
+    )
+    set_active_bank_rail(bank)
+
     r_pay = agent.run(
         event_type="payment",
         bank_event={
@@ -139,6 +153,20 @@ def test_erp_06_hard_negative_unusual_valid_reconciliation_and_credit_note_perio
         jurisdiction="EU",
     )
     inv = r_inv["invoice"]
+    from agents.finance_compliance.tools.payment_tools import set_active_bank_rail
+    from simulation.adapters import BankRailAdapter
+    bank = BankRailAdapter()
+    bank.record_settlement(
+        transaction_ref="TX-UNUSUAL-VALID",
+        direction="inbound",
+        amount=inv["total_amount"],
+        currency="USD",
+        sim_day=1,
+        party_id="C-ERP-HN",
+        invoice_id=inv["invoice_id"],
+    )
+    set_active_bank_rail(bank)
+
     # Exact settled payment (unusually high amount, but matches invoice 9999 + 20% VAT = 11998.80)
     r_pay = agent.run(
         event_type="payment",

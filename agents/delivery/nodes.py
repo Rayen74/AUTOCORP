@@ -310,7 +310,14 @@ def feasibility_check_node(state: DeliveryState, gateway: ToolGateway) -> Delive
 
     try:
         target_date = date.fromisoformat(state["deadline"])
-        available_days = (target_date - date.today()).days
+        if state.get("sim_date"):
+            ref_date = date.fromisoformat(str(state["sim_date"]))
+        elif state.get("sim_day") is not None:
+            from datetime import timedelta
+            ref_date = date(2026, 11, 1) + timedelta(days=max(0, int(state["sim_day"]) - 1))
+        else:
+            ref_date = date.today()
+        available_days = (target_date - ref_date).days
     except ValueError:
         assessment = FeasibilityAssessment(
             status=FeasibilityStatus.UNCLEAR,

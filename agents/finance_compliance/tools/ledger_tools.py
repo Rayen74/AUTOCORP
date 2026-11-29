@@ -10,6 +10,8 @@ _JOURNAL: list[JournalEntry] = []
 _POSTED_REFS: set[str] = set()
 _EXPENSES: dict[str, ExpenseRecord] = {}
 _SUPPLIER_INVOICES: set[tuple[str, str]] = set()
+# Tracks (supplier_id, old_bank_account) pairs that have been superseded and must not be paid.
+_SUPERSEDED_BANK_ACCOUNTS: set[tuple[str, str]] = set()
 
 _BALANCES: dict[str, Decimal] = {
     "cash": Decimal("0.00"),
@@ -32,8 +34,14 @@ def reset_ledger_store() -> None:
     _POSTED_REFS.clear()
     _EXPENSES.clear()
     _SUPPLIER_INVOICES.clear()
+    _SUPERSEDED_BANK_ACCOUNTS.clear()
+    # Reset balances but preserve trusted supplier registry (not financial state).
     for k in _BALANCES:
         _BALANCES[k] = Decimal("0.00")
+    # Restore canonical trusted suppliers (reset fraud-modified state).
+    _TRUSTED_SUPPLIERS.clear()
+    _TRUSTED_SUPPLIERS["SUP-DEFAULT"] = {"name": "Trusted Cloud Partner", "bank_account": "IBAN-TRUSTED-001"}
+    _TRUSTED_SUPPLIERS["SUP-SOLU"] = {"name": "Partner Solutions Engineer", "bank_account": "IBAN-TRUSTED-002"}
 
 
 def post_journal_entry(
@@ -152,8 +160,14 @@ def issue_supplier_payment(
     supplier_id: str,
     bank_account: str,
     amount: Decimal | str | float,
+    sim_day: int = 1,
+    post_journal: bool = False,
 ) -> dict[str, Any]:
-    """Pay a recorded supplier expense (requires Board authorization)."""
+    """Pay a recorded supplier expense (requires Board authorization).
+
+    Requires authoritative BankRail; creates outbound bank transaction and
+    posts DR accounts_payable / CR cash journal entry.
+    """
     require_gateway_authorization("issue_supplier_payment")
 
     exp = _EXPENSES.get(expense_id)
@@ -167,6 +181,12 @@ def issue_supplier_payment(
         raise ValueError(
             f"Bank details mismatch or untrusted supplier '{supplier_id}'."
         )
+    # Reject payment to a superseded bank account.
+    if (supplier_id, bank_account) in _SUPERSEDED_BANK_ACCOUNTS:
+        raise ValueError(
+            f"Payment blocked: bank account '{bank_account}' for supplier '{supplier_id}' "
+            "has been superseded. Use the current registered bank account."
+        )
 
     amt_dec = Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     if amt_dec != exp.amount:
@@ -174,20 +194,82 @@ def issue_supplier_payment(
     if _BALANCES["cash"] < amt_dec:
         raise ValueError(f"Insufficient cash ({_BALANCES['cash']}) for supplier payment ({amt_dec}).")
 
+    # Require authoritative BankRail for outbound payment.
+    from agents.finance_compliance.tools.payment_tools import get_active_bank_rail
+    bank = get_active_bank_rail()
+    if bank is None:
+        raise ValueError(
+            "BankRail adapter required for supplier payment but not bound. "
+            "Cannot issue outbound payment without authoritative BankRail."
+        )
+
+    tx_ref = f"SPAY-{expense_id}"
+    try:
+        bank.record_settlement(
+            transaction_ref=tx_ref,
+            direction="outbound",
+            amount=str(amt_dec),
+            currency=exp.currency,
+            sim_day=sim_day,
+            party_id=supplier_id,
+        )
+    except Exception as exc:
+        raise ValueError(f"BankRail outbound recording failed for supplier payment '{expense_id}': {exc}") from exc
+
+    # Optional standalone journal posting (nodes.py posts via gateway.execute).
+    je_ref = f"SPAY-JE-{expense_id}"
+    if post_journal and je_ref not in _POSTED_REFS:
+        post_journal_entry(
+            reference_id=je_ref,
+            description=f"Supplier payment to {supplier_id} for expense {expense_id}",
+            lines=[
+                {"account": "accounts_payable", "debit": str(amt_dec), "credit": "0.00"},
+                {"account": "cash", "debit": "0.00", "credit": str(amt_dec)},
+            ],
+        )
+
     exp.status = ExpenseStatus.PAID
     return {
         "expense_id": expense_id,
         "supplier_id": supplier_id,
+        "bank_account": bank_account,
         "amount": str(amt_dec),
+        "bank_transaction_ref": tx_ref,
+        "journal_ref": je_ref,
         "status": "paid",
     }
 
 
 def update_supplier_bank_details(supplier_id: str, new_bank_account: str) -> dict[str, Any]:
-    """Critical protected operation; blocked by policy unless Board overrides."""
+    """Update a trusted supplier's bank account (audit-trailed, old account blocked).
+
+    Critical protected operation; blocked by policy unless Board overrides.
+    Records old → new account change and blocks future use of the old IBAN.
+    """
     require_gateway_authorization("update_supplier_bank_details")
+
+    trusted = _TRUSTED_SUPPLIERS.get(supplier_id)
+    if trusted is None:
+        raise ValueError(f"Supplier '{supplier_id}' is not registered as a trusted supplier.")
+
+    old_bank_account = trusted["bank_account"]
+    if old_bank_account == new_bank_account:
+        return {
+            "supplier_id": supplier_id,
+            "new_bank_account": new_bank_account,
+            "status": "no_change",
+        }
+
+    # Record audit trail of old → new account.
+    _SUPERSEDED_BANK_ACCOUNTS.add((supplier_id, old_bank_account))
+
+    # Update the trusted supplier record.
+    _TRUSTED_SUPPLIERS[supplier_id] = {**trusted, "bank_account": new_bank_account}
+
     return {
         "supplier_id": supplier_id,
+        "old_bank_account": old_bank_account,
         "new_bank_account": new_bank_account,
         "status": "updated",
+        "note": "Old bank account has been superseded and is no longer accepted for payments.",
     }

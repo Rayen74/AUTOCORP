@@ -69,6 +69,11 @@ def set_llm_budget_tracker(tracker: Any | None) -> None:
 
 def _chat(messages: list[dict], max_tokens: int = 512, temperature: float = 0.1) -> str:
     """Send messages to the active provider and return the assistant text."""
+    if os.environ.get("COMPETITION_MODE", "").strip().lower() in {"1", "true", "yes"}:
+        from infrastructure.offline_policy import OfflineNetworkBlockedError
+        raise OfflineNetworkBlockedError(
+            "External LLM API calls are disabled in COMPETITION_MODE=1 (offline execution)."
+        )
     provider = _active_provider()
     reservation: Any | None = None
     if _ACTIVE_BUDGET_TRACKER is not None:

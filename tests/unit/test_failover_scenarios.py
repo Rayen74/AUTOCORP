@@ -120,6 +120,20 @@ def _settled_invoice_and_payment(finance: FinanceComplianceAgent, customer_id: s
     assert r_inv["status"] == "invoiced"
     inv_id = r_inv["invoice"]["invoice_id"]
 
+    from agents.finance_compliance.tools.payment_tools import set_active_bank_rail
+    from simulation.adapters import BankRailAdapter
+    bank = BankRailAdapter()
+    bank.record_settlement(
+        transaction_ref="TX-FIN-OK",
+        direction="inbound",
+        amount="3000.00",
+        currency="USD",
+        sim_day=1,
+        party_id=customer_id,
+        invoice_id=inv_id,
+    )
+    set_active_bank_rail(bank)
+
     r_pay = finance.run(
         event_type="payment",
         bank_event={

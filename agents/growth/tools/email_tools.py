@@ -43,6 +43,11 @@ def draft_outreach_email(
 
 def _send_via_resend(to: str, subject: str, body: str) -> dict[str, Any]:
     """Send an email using the Resend REST API."""
+    if os.environ.get("COMPETITION_MODE", "").strip().lower() in {"1", "true", "yes"}:
+        from infrastructure.offline_policy import OfflineNetworkBlockedError
+        raise OfflineNetworkBlockedError(
+            "Resend external email API is disabled in COMPETITION_MODE=1 (offline execution)."
+        )
     api_key = os.environ.get("RESEND_API_KEY", "")
     if not api_key:
         raise EnvironmentError("RESEND_API_KEY is not set.")
@@ -80,12 +85,13 @@ def _send_via_resend(to: str, subject: str, body: str) -> dict[str, Any]:
 
 
 def send_email(to: str, subject: str, body: str) -> dict[str, Any]:
-    """Send an email via Resend when RESEND_LIVE=true, otherwise simulate.
+    """Send an email via Resend when RESEND_LIVE=true (and not COMPETITION_MODE), otherwise simulate.
 
     Always requires ToolGateway authorization.
     """
     require_gateway_authorization("send_email")
-    if os.environ.get("RESEND_LIVE", "").lower() == "true":
+    competition_mode = os.environ.get("COMPETITION_MODE", "").strip().lower() in {"1", "true", "yes"}
+    if not competition_mode and os.environ.get("RESEND_LIVE", "").lower() == "true":
         return _send_via_resend(to=to, subject=subject, body=body)
     return {
         "provider": "simulated",

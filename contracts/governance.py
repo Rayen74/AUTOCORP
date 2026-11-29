@@ -5,7 +5,9 @@ from decimal import Decimal
 from enum import Enum
 import hashlib
 import json
+from pathlib import Path
 import secrets
+import sqlite3
 from threading import Lock
 from typing import Any
 from uuid import uuid4
@@ -171,6 +173,7 @@ class BoardAuthorizationService:
         excess_penalty_points: float = 0.0,
         company_id: str = "AUTOCORP-SIM-01",
         registered_board_members: frozenset[str] | None = None,
+        persist_path: str | Path | None = None,
     ) -> None:
         self.policy_version = policy_version
         self.monthly_escalation_limit = monthly_escalation_limit
@@ -179,6 +182,7 @@ class BoardAuthorizationService:
         self.registered_board_members = (
             registered_board_members if registered_board_members is not None else REGISTERED_BOARD_MEMBERS
         )
+        self.persist_path = Path(persist_path) if persist_path is not None else None
         self._requests: dict[str, ApprovalRequest] = {}
         self._authorizations: dict[str, BoardAuthorization] = {}
         self._monthly_escalations: dict[str, list[str]] = {}
@@ -190,6 +194,67 @@ class BoardAuthorizationService:
         self._unnecessary_escalations: int = 0
         self._rejected_before_board: int = 0
         self._lock = Lock()
+        if self.persist_path is not None:
+            self.persist_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_db()
+            self._load_state()
+
+    def _init_db(self) -> None:
+        assert self.persist_path is not None
+        with sqlite3.connect(self.persist_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS governance_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    requests_json TEXT NOT NULL,
+                    authorizations_json TEXT NOT NULL,
+                    monthly_escalations_json TEXT NOT NULL,
+                    escalation_records_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def _save_state(self) -> None:
+        if self.persist_path is None:
+            return
+        with sqlite3.connect(self.persist_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO governance_state (
+                    id, requests_json, authorizations_json,
+                    monthly_escalations_json, escalation_records_json
+                )
+                VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    requests_json=excluded.requests_json,
+                    authorizations_json=excluded.authorizations_json,
+                    monthly_escalations_json=excluded.monthly_escalations_json,
+                    escalation_records_json=excluded.escalation_records_json
+                """,
+                (
+                    json.dumps({k: v.model_dump(mode="json") for k, v in self._requests.items()}),
+                    json.dumps({k: v.model_dump(mode="json") for k, v in self._authorizations.items()}),
+                    json.dumps(self._monthly_escalations),
+                    json.dumps({k: v.model_dump(mode="json") for k, v in self._escalation_records.items()}),
+                ),
+            )
+            conn.commit()
+
+    def _load_state(self) -> None:
+        if self.persist_path is None or not self.persist_path.exists():
+            return
+        with sqlite3.connect(self.persist_path) as conn:
+            row = conn.execute(
+                "SELECT requests_json, authorizations_json, monthly_escalations_json, escalation_records_json "
+                "FROM governance_state WHERE id = 1"
+            ).fetchone()
+        if not row:
+            return
+        self._requests = {k: ApprovalRequest.model_validate(v) for k, v in json.loads(row[0]).items()}
+        self._authorizations = {k: BoardAuthorization.model_validate(v) for k, v in json.loads(row[1]).items()}
+        self._monthly_escalations = json.loads(row[2])
+        self._escalation_records = {k: EscalationRecord.model_validate(v) for k, v in json.loads(row[3]).items()}
 
     def create_request(
         self,
@@ -208,6 +273,7 @@ class BoardAuthorizationService:
         )
         with self._lock:
             self._requests[req.request_id] = req
+            self._save_state()
         return req
 
     def record_board_decision(
@@ -254,6 +320,7 @@ class BoardAuthorizationService:
                     esc.board_member_id = board_member_id
                     esc.decision_reason = reason
                     esc.authorization_reference = auth.authorization_ref
+            self._save_state()
             return auth
 
     def verify_and_consume(
@@ -299,6 +366,7 @@ class BoardAuthorizationService:
 
             auth.consumed = True
             auth.consumed_at = now
+            self._save_state()
             return auth
 
     def get_authorization(self, authorization_ref: str) -> BoardAuthorization | None:
@@ -406,6 +474,7 @@ class BoardAuthorizationService:
                 penalty_points=self.excess_penalty_points if is_excess else 0.0,
             )
             self._escalation_records[esc.escalation_id] = esc
+            self._save_state()
             return req
 
     def apply_policy_change(
@@ -523,10 +592,13 @@ def evaluate_policy(
     max_discount = Decimal(str(max_auto_discount_pct))
 
     if request.risk_level == RiskLevel.CRITICAL:
+        # CRITICAL actions always require Board authorization; they cannot be auto-approved.
+        # Return REQUIRES_HUMAN so the caller is directed to obtain Board approval,
+        # rather than DENIED which would permanently block the action.
         return PolicyCheckResult(
-            decision=ApprovalDecision.DENIED,
-            reason="Critical risk actions are blocked by default policy.",
-            matched_rule="block_critical_risk",
+            decision=ApprovalDecision.REQUIRES_HUMAN,
+            reason="Critical risk actions require explicit Human Board authorization.",
+            matched_rule="critical_requires_board",
         )
 
     if request.action_name in protected:

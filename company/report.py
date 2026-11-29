@@ -9,6 +9,7 @@ def generate_competition_report(
     ablation: dict[str, Any],
     test_summary: str,
     output_path: str | Path = "docs/COMPETITION_REPORT.md",
+    run_metadata: dict[str, Any] | None = None,
 ) -> Path:
     """Write reproducible competition report grounded in actual execution results."""
     esc = sim_summary.get("escalations", {})
@@ -16,8 +17,18 @@ def generate_competition_report(
     comp = ablation.get("comparison", {})
     on_res = ablation.get("specialist_enabled", {})
     off_res = ablation.get("specialist_disabled", {})
+    ev_lc = sim_summary.get("event_lifecycle", {})
+    meta = run_metadata or {}
 
     md = f"""# AUTOCORP — Competition Technical Report
+
+## 0. Run Provenance & Verification Metadata
+- **Run ID:** `{meta.get('run_id', 'n/a')}`
+- **Git Commit:** `{meta.get('commit_sha', 'n/a')}`
+- **Wall-Clock Duration:** {meta.get('wall_clock_seconds', 'n/a')}s
+- **Offline Enforcement:** `{meta.get('offline_verified', False)}` (`COMPETITION_MODE=1` + `OfflinePolicy.assert_offline()`)
+- **BankRail ↔ Ledger Reconciled:** `{sim_summary.get('bank_ledger_reconciled')}` (Bank: ${sim_summary.get('bank_cash_balance')}, Ledger: ${sim_summary.get('final_cash')}, Discrepancy: ${sim_summary.get('bank_ledger_discrepancy')})
+- **Event Lifecycle Store:** {ev_lc.get('total', 0)} tracked ({ev_lc.get('completed', 0)} completed, {ev_lc.get('retried', 0)} retried, {ev_lc.get('dead_letter', 0)} dead-letter)
 
 ## 1. Architectural Hypothesis & Graph Coordination
 AUTOCORP is implemented as a stateful **LangGraph `StateGraph`** coordinating four specialized agent subgraphs (**Growth**, **Delivery**, **Finance & Compliance**, **Dispute & Fraud**) behind a centralized **ToolGateway** and **Human Board** authorization service.

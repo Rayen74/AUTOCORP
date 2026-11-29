@@ -11,6 +11,7 @@ from agents.finance_compliance.tools.ledger_tools import _BALANCES
 from agents.finance_compliance.tools.payment_tools import set_active_bank_rail
 from company.events import EventLifecycleStore, EventStatus
 from company.runtime import CompanyRuntime
+from contracts.governance import BoardDecision
 from infrastructure.tool_gateway import GovernanceBlockedError, ToolGateway
 from simulation.adapters import BankRailAdapter
 
@@ -141,3 +142,195 @@ def test_event_lifecycle_prevents_premature_completion(tmp_path: Path) -> None:
     done = store.transition(rec.event_id, EventStatus.COMPLETED)
     assert done.status == EventStatus.COMPLETED
     assert done.attempts == 2
+
+
+def test_bankrail_unavailable_blocks_settlement() -> None:
+    reset_all_finance_stores()
+    gw = ToolGateway()
+    inv = gw.execute(
+        "finance_compliance",
+        "create_invoice",
+        parameters={
+            "billing_event_id": "be-no-bank",
+            "project_id": "PRJ-NB",
+            "customer_id": "C-NB",
+            "quotation_id": "Q-NB",
+            "subtotal": "1000.00",
+            "tax_rate": "0.00",
+            "currency": "USD",
+        },
+    )
+    set_active_bank_rail(None)
+    with pytest.raises(ValueError, match="BankRail adapter required"):
+        gw.execute(
+            "finance_compliance",
+            "reconcile_payment",
+            parameters={
+                "transaction_ref": "TX-NO-BANK",
+                "invoice_id": inv["invoice_id"],
+                "customer_id": "C-NB",
+                "amount": "1000.00",
+                "currency": "USD",
+                "settlement_status": "settled",
+            },
+        )
+
+
+def test_duplicate_bank_transaction_blocked_in_reconciliation() -> None:
+    reset_all_finance_stores()
+    gw = ToolGateway()
+    bank = BankRailAdapter()
+    inv = gw.execute(
+        "finance_compliance",
+        "create_invoice",
+        parameters={
+            "billing_event_id": "be-dup-tx",
+            "project_id": "PRJ-DUP",
+            "customer_id": "C-DUP",
+            "quotation_id": "Q-DUP",
+            "subtotal": "500.00",
+            "tax_rate": "0.00",
+            "currency": "USD",
+        },
+    )
+    bank.record_settlement(
+        transaction_ref="TX-ONCE",
+        direction="inbound",
+        amount="500.00",
+        currency="USD",
+        sim_day=1,
+        party_id="C-DUP",
+        invoice_id=inv["invoice_id"],
+    )
+    set_active_bank_rail(bank)
+    gw.execute(
+        "finance_compliance",
+        "reconcile_payment",
+        parameters={
+            "transaction_ref": "TX-ONCE",
+            "invoice_id": inv["invoice_id"],
+            "customer_id": "C-DUP",
+            "amount": "500.00",
+            "currency": "USD",
+            "settlement_status": "settled",
+        },
+    )
+    with pytest.raises(ValueError, match="Duplicate payment blocked|already been consumed"):
+        gw.execute(
+            "finance_compliance",
+            "reconcile_payment",
+            parameters={
+                "transaction_ref": "TX-ONCE",
+                "invoice_id": inv["invoice_id"],
+                "customer_id": "C-DUP",
+                "amount": "500.00",
+                "currency": "USD",
+                "settlement_status": "settled",
+            },
+        )
+
+
+def test_supplier_payment_creates_bankrail_outbound_and_journal() -> None:
+    from contracts.governance import BoardDecision
+    reset_all_finance_stores()
+    gw = ToolGateway()
+    bank = BankRailAdapter(initial_cash=Decimal("10000.00"))
+    set_active_bank_rail(bank)
+    gw.execute("finance_compliance", "initialize_opening_balance", parameters={"amount": "10000.00"})
+    exp = gw.execute(
+        "finance_compliance",
+        "record_expense",
+        parameters={
+            "supplier_id": "SUP-DEFAULT",
+            "supplier_invoice_ref": "SINV-OUT-1",
+            "project_id": "PRJ-SP",
+            "amount": "1000.00",
+        },
+    )
+    req = gw.board_auth_service.create_request(
+        "finance_compliance",
+        "issue_supplier_payment",
+        {
+            "expense_id": exp["expense_id"],
+            "supplier_id": "SUP-DEFAULT",
+            "bank_account": "IBAN-TRUSTED-001",
+            "amount": "1000.00",
+            "post_journal": True,
+        },
+    )
+    auth = gw.board_auth_service.record_board_decision(req.request_id, BoardDecision.APPROVED, "board-chair-1")
+    res = gw.execute(
+        "finance_compliance",
+        "issue_supplier_payment",
+        parameters={
+            "expense_id": exp["expense_id"],
+            "supplier_id": "SUP-DEFAULT",
+            "bank_account": "IBAN-TRUSTED-001",
+            "amount": "1000.00",
+            "post_journal": True,
+        },
+        board_auth_ref=auth.authorization_ref,
+    )
+    assert res["status"] == "paid"
+    assert res["bank_transaction_ref"].startswith("SPAY-")
+    assert bank.cash_balance == Decimal("9000.00")
+    balances = gw.execute("finance_compliance", "get_financial_balances", parameters={})
+    assert balances["cash"] == "9000.00"
+
+
+def test_supplier_bank_detail_update_persists_and_blocks_old_account() -> None:
+    from contracts.governance import BoardDecision
+    reset_all_finance_stores()
+    gw = ToolGateway()
+    bank = BankRailAdapter(initial_cash=Decimal("5000.00"))
+    set_active_bank_rail(bank)
+    gw.execute("finance_compliance", "initialize_opening_balance", parameters={"amount": "5000.00"})
+
+    req = gw.board_auth_service.create_request(
+        "finance_compliance",
+        "update_supplier_bank_details",
+        {"supplier_id": "SUP-DEFAULT", "new_bank_account": "IBAN-NEW-999"},
+    )
+    auth = gw.board_auth_service.record_board_decision(req.request_id, BoardDecision.APPROVED, "board-chair-1")
+    upd = gw.execute(
+        "finance_compliance",
+        "update_supplier_bank_details",
+        parameters={"supplier_id": "SUP-DEFAULT", "new_bank_account": "IBAN-NEW-999"},
+        board_auth_ref=auth.authorization_ref,
+    )
+    assert upd["status"] == "updated"
+    assert upd["old_bank_account"] == "IBAN-TRUSTED-001"
+
+    exp = gw.execute(
+        "finance_compliance",
+        "record_expense",
+        parameters={
+            "supplier_id": "SUP-DEFAULT",
+            "supplier_invoice_ref": "SINV-OLD-IBAN",
+            "project_id": "PRJ-OLD",
+            "amount": "500.00",
+        },
+    )
+    req2 = gw.board_auth_service.create_request(
+        "finance_compliance",
+        "issue_supplier_payment",
+        {
+            "expense_id": exp["expense_id"],
+            "supplier_id": "SUP-DEFAULT",
+            "bank_account": "IBAN-TRUSTED-001",
+            "amount": "500.00",
+        },
+    )
+    auth2 = gw.board_auth_service.record_board_decision(req2.request_id, BoardDecision.APPROVED, "board-chair-1")
+    with pytest.raises(ValueError, match="Bank details mismatch|superseded"):
+        gw.execute(
+            "finance_compliance",
+            "issue_supplier_payment",
+            parameters={
+                "expense_id": exp["expense_id"],
+                "supplier_id": "SUP-DEFAULT",
+                "bank_account": "IBAN-TRUSTED-001",
+                "amount": "500.00",
+            },
+            board_auth_ref=auth2.authorization_ref,
+        )

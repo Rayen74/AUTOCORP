@@ -1,6 +1,9 @@
-"""Monthly model-call budget tracker with atomic reservation and offline fallback."""
+"""Monthly model-call budget tracker with atomic reservation, SQLite persistence, and offline fallback."""
 
 from decimal import Decimal, ROUND_HALF_UP
+import json
+from pathlib import Path
+import sqlite3
 from threading import Lock
 from typing import Any
 
@@ -24,12 +27,70 @@ class ModelUsageEntry(BaseModel):
 class ModelBudgetTracker:
     """Tracks company-wide monthly model-call budget with atomic reserve & commit."""
 
-    def __init__(self, monthly_budget_usd: Decimal | str = Decimal("25.00")) -> None:
+    def __init__(
+        self,
+        monthly_budget_usd: Decimal | str = Decimal("25.00"),
+        persist_path: str | Path | None = None,
+    ) -> None:
         self.monthly_budget_usd = Decimal(str(monthly_budget_usd)).quantize(Decimal("0.01"))
+        self.persist_path = Path(persist_path) if persist_path is not None else None
         self._reserved_usd = Decimal("0.00")
         self._spent_usd = Decimal("0.00")
         self._entries: list[ModelUsageEntry] = []
         self._lock = Lock()
+        if self.persist_path is not None:
+            self.persist_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_db()
+            self._load()
+
+    def _init_db(self) -> None:
+        assert self.persist_path is not None
+        with sqlite3.connect(self.persist_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS budget_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    monthly_budget_usd TEXT NOT NULL,
+                    spent_usd TEXT NOT NULL,
+                    entries_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def _save(self) -> None:
+        if self.persist_path is None:
+            return
+        entries_data = [e.model_dump(mode="json") for e in self._entries]
+        with sqlite3.connect(self.persist_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO budget_state (id, monthly_budget_usd, spent_usd, entries_json)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    monthly_budget_usd=excluded.monthly_budget_usd,
+                    spent_usd=excluded.spent_usd,
+                    entries_json=excluded.entries_json
+                """,
+                (
+                    str(self.monthly_budget_usd),
+                    str(self._spent_usd),
+                    json.dumps(entries_data),
+                ),
+            )
+            conn.commit()
+
+    def _load(self) -> None:
+        if self.persist_path is None or not self.persist_path.exists():
+            return
+        with sqlite3.connect(self.persist_path) as conn:
+            row = conn.execute(
+                "SELECT monthly_budget_usd, spent_usd, entries_json FROM budget_state WHERE id = 1"
+            ).fetchone()
+        if not row:
+            return
+        self._spent_usd = Decimal(row[1])
+        self._entries = [ModelUsageEntry.model_validate(e) for e in json.loads(row[2])]
 
     @property
     def remaining_usd(self) -> Decimal:
@@ -86,6 +147,7 @@ class ModelBudgetTracker:
                 cost_usd=actual,
             )
             self._entries.append(entry)
+            self._save()
             return entry
 
     def release(self, reserved_usd: Decimal | str) -> None:

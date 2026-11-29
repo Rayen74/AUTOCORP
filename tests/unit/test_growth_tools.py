@@ -26,6 +26,7 @@ def test_evaluate_policy_requires_human_for_send_email() -> None:
 
 
 def test_evaluate_policy_blocks_critical_risk() -> None:
+    """CRITICAL risk actions always require Board authorization (never auto-approved or silently denied)."""
     result = evaluate_policy(
         PolicyCheckRequest(
             agent_name="growth",
@@ -33,7 +34,9 @@ def test_evaluate_policy_blocks_critical_risk() -> None:
             risk_level=RiskLevel.CRITICAL,
         )
     )
-    assert result.decision == ApprovalDecision.DENIED
+    # CRITICAL → REQUIRES_HUMAN: agents must obtain Board approval; they are not silently denied.
+    assert result.decision == ApprovalDecision.REQUIRES_HUMAN
+    assert "board" in result.reason.lower() or "critical" in result.reason.lower()
 
 
 def test_evaluate_policy_enforces_discount_authority() -> None:

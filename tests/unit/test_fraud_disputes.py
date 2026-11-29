@@ -61,6 +61,19 @@ def _seed_invoice_and_payment(gw: ToolGateway, settled: bool = True):
     inv_id = r_inv["invoice"]["invoice_id"]
     pay_id = None
     if settled:
+        from agents.finance_compliance.tools.payment_tools import set_active_bank_rail
+        from simulation.adapters import BankRailAdapter
+        bank = BankRailAdapter()
+        bank.record_settlement(
+            transaction_ref="TX-BANK-VALID",
+            direction="inbound",
+            amount="2000.00",
+            currency="USD",
+            sim_day=1,
+            party_id="C-FD-1",
+            invoice_id=inv_id,
+        )
+        set_active_bank_rail(bank)
         r_pay = fin.run(
             event_type="payment",
             bank_event={
