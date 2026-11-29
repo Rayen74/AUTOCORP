@@ -1,9 +1,9 @@
 # AUTOCORP — Competition Technical Report
 
 ## 0. Run Provenance & Verification Metadata
-- **Run ID:** `run-0fdecda0`
-- **Git Commit:** `e671d6d`
-- **Wall-Clock Duration:** 2.12s
+- **Run ID:** `run-190e2188`
+- **Git Commit:** `ca32f27`
+- **Wall-Clock Duration:** 2.19s
 - **Offline Enforcement:** `True` (`COMPETITION_MODE=1` + `OfflinePolicy.assert_offline()`)
 - **BankRail ↔ Ledger Reconciled:** `True` (Bank: $68000.00, Ledger: $68000.00, Discrepancy: $0.00)
 - **Event Lifecycle Store:** 11 tracked (11 completed, 0 retried, 0 dead-letter)
@@ -41,7 +41,7 @@ Rather than a fixed sequential chain, incoming events are routed conditionally, 
 | Legitimate Accepted | 4 | 4 | — |
 | Disputes Resolved | 1 | 0 | — |
 | Final Cash | $68000.00 | $68000.00 | — |
-| Elapsed Time (s) | 0.765 | 0.584 | — |
+| Elapsed Time (s) | 0.76 | 0.634 | — |
 
 ## 5. Bonus Evidence Matrix
 | Specialist | Domain depth /4 | Integration /3 | Evidence /3 | Total /10 | Unproven items |
@@ -50,7 +50,7 @@ Rather than a fixed sequential chain, incoming events are routed conditionally, 
 | ERP & Accounting | Measured (`erp_accounting.py`) | Measured (`company/graph.py`, `ToolGateway`) | Measured (`test_erp_accounting_pack.py`) | Jury-evaluated | Multi-currency FX revaluation |
 
 ## 6. Automated Test Evidence
-- `131 passed, 1 skipped in 14.14s`
+- `133 passed, 1 skipped in 15.35s`
 
 ## 7. Responsible-AI Note
 - **Autonomous Decisions:** Agents may qualify leads, plan delivery, validate margins, issue verified invoices, reconcile settled bank records, and place temporary fraud holds within delegated policy limits.

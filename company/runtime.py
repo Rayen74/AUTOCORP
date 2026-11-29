@@ -204,6 +204,7 @@ class CompanyRuntime:
             reset_dispute_cases()
             get_delegation_service().reset()
             for stale_db in (
+                self.data_dir / "clock.json",
                 self.data_dir / "budget.db",
                 self.data_dir / "governance.db",
                 self.data_dir / "events" / "autocorp_events.db",

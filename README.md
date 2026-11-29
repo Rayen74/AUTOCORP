@@ -2,7 +2,7 @@
 
 A fully offline, stateful **LangGraph graph-based multi-agent system** that autonomously operates a B2B services company across a 30-day synthetic simulation: acquiring customers, delivering projects, managing finances, handling disputes, preventing fraud, and satisfying compliance obligations under strict governance.
 
-Built for competition: 100% offline deterministic execution, 110 tests passing, verifiable reproducible evidence at every step.
+Built for competition: 100% offline deterministic execution, 133 tests passing, verifiable reproducible evidence at every step, plus a **FastAPI + Next.js (Tailwind CSS)** web dashboard.
 
 ---
 
@@ -18,13 +18,17 @@ Built for competition: 100% offline deterministic execution, 110 tests passing, 
 # 3. Run the 30-day competition simulation (offline, with ablation, dashboard & report)
 .\.venv\Scripts\python.exe run_competition_sim.py
 
-# 4. Open the HTML dashboard in your browser
-Start-Process docs\dashboard.html
+# 4. (Optional) Start the FastAPI backend + Next.js Tailwind dashboard
+.\.venv\Scripts\uvicorn.exe api.app:app --reload --port 8000
+# In a second terminal:
+cd frontend; npm run dev
+# Open http://localhost:3000
 ```
 
 **Last verified output:**
-- Tests: `110 passed, 1 skipped`
-- Simulation: Day 30, `$50 000` → `$68 000` cash, 2 projects delivered, 2 fraud attacks blocked, 0 missed, 0 false positives, 195 audit events
+- Tests: `133 passed, 1 skipped` (15.86s)
+- Simulation: Day 30, `$50,000.00` → `$68,000.00` cash (`BankRail Reconciled: True`), 2 projects delivered, 2 fraud attacks blocked, 0 missed, 0 false positives, 11/11 lifecycle events completed, 201 audit events
+- Frontend build: `next build` succeeded (`0` errors, Tailwind CSS v4)
 
 ---
 
@@ -55,6 +59,16 @@ The company-level `StateGraph` (`company/graph.py`) drives four compiled agent s
 
 ```
 AutoCorp/
+├── api/
+│   ├── __init__.py
+│   └── app.py                      # FastAPI backend wrapping CompanyRuntime & LangGraph
+├── frontend/                       # Next.js 15 + Tailwind CSS v4 dashboard
+│   ├── package.json
+│   ├── postcss.config.mjs
+│   └── src/app/
+│       ├── globals.css
+│       ├── layout.tsx
+│       └── page.tsx                # Multi-tab dashboard (Overview, Finance, Ops, Governance, Events, Audit)
 ├── agents/
 │   ├── growth/                     # Growth Agent
 │   │   ├── agent.py                # GrowthAgent — LangGraph runner + Board resume
