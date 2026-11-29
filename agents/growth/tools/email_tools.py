@@ -1,10 +1,15 @@
-"""Email tools for the Growth agent."""
+"""Email tools for the Growth agent (supports simulated mode and live Resend API)."""
 
 from decimal import Decimal
+import os
 from typing import Any
+
+import requests
 
 from agents.growth.prompts import OUTREACH_EMAIL_TEMPLATE
 from infrastructure.tool_gateway import require_gateway_authorization
+
+RESEND_API_URL = "https://api.resend.com/emails"
 
 
 def draft_outreach_email(
@@ -36,10 +41,54 @@ def draft_outreach_email(
     }
 
 
-def send_email(to: str, subject: str, body: str) -> dict[str, Any]:
-    """Send an email (requires ToolGateway authorization)."""
-    require_gateway_authorization("send_email")
+def _send_via_resend(to: str, subject: str, body: str) -> dict[str, Any]:
+    """Send an email using the Resend REST API."""
+    api_key = os.environ.get("RESEND_API_KEY", "")
+    if not api_key:
+        raise EnvironmentError("RESEND_API_KEY is not set.")
+
+    sender = os.environ.get("EMAIL_FROM", "onboarding@resend.dev")
+    reply_to = os.environ.get("EMAIL_REPLY_TO")
+    payload: dict[str, Any] = {
+        "from": sender,
+        "to": [to],
+        "subject": subject,
+        "text": body,
+    }
+    if reply_to:
+        payload["reply_to"] = reply_to
+
+    resp = requests.post(
+        RESEND_API_URL,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json=payload,
+        timeout=30,
+    )
+    resp.raise_for_status()
+    data = resp.json()
     return {
+        "provider": "resend",
+        "email_id": data.get("id"),
+        "to": to,
+        "subject": subject,
+        "body_preview": body[:120],
+        "status": "sent",
+    }
+
+
+def send_email(to: str, subject: str, body: str) -> dict[str, Any]:
+    """Send an email via Resend when RESEND_LIVE=true, otherwise simulate.
+
+    Always requires ToolGateway authorization.
+    """
+    require_gateway_authorization("send_email")
+    if os.environ.get("RESEND_LIVE", "").lower() == "true":
+        return _send_via_resend(to=to, subject=subject, body=body)
+    return {
+        "provider": "simulated",
         "to": to,
         "subject": subject,
         "body_preview": body[:120],
