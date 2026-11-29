@@ -14,10 +14,12 @@ from agents.growth.tools import (
 )
 from contracts.governance import (
     ApprovalDecision,
+    AuthorizationVerificationError,
     POLICY_VERSION,
     PolicyCheckRequest,
     RiskLevel,
     evaluate_policy,
+    fingerprint_parameters,
 )
 from contracts.handoff import EvidenceRecord, HandoffRequest, TrustLevel
 from infrastructure.tool_gateway import GovernanceBlockedError, ToolGateway
@@ -114,13 +116,18 @@ def qualify_lead_node(state: GrowthState, gateway: ToolGateway) -> GrowthState:
 
 
 def prepare_quotation_node(state: GrowthState, gateway: ToolGateway) -> GrowthState:
-    """Generate a quotation, check discount authority, and draft an outreach email."""
+    """Generate a quotation, enforce Board discount authority, and draft outreach email."""
+    if state.get("quotation") and state.get("email_draft"):
+        return {**state, "status": "proposal_prepared"}
+
     lead = state["lead"]
     qualification = state["qualification"]
     run_id = state.get("run_id")
     discount_pct = Decimal(str(lead.get("requested_discount_pct", "0")))
-    approved = bool(state.get("approved", False))
+    board_auth_refs = dict(state.get("board_auth_refs", {}))
+    pending_reqs = list(state.get("pending_approval_requests", []))
 
+    discount_params = {"lead_id": lead["lead_id"], "discount_pct": str(discount_pct)}
     discount_policy = evaluate_policy(
         PolicyCheckRequest(
             agent_name="growth",
@@ -134,18 +141,34 @@ def prepare_quotation_node(state: GrowthState, gateway: ToolGateway) -> GrowthSt
     )
     if discount_policy.decision == ApprovalDecision.DENIED:
         return {**state, "status": "failed", "error": discount_policy.reason}
-    if discount_policy.decision == ApprovalDecision.REQUIRES_HUMAN and not approved:
-        gateway.audit_logger.log(
-            agent="growth",
-            action="apply_discount",
-            status="pending_approval",
-            details={"discount_pct": str(discount_pct), "reason": discount_policy.reason},
-        )
-        return {
-            **state,
-            "approval_required": True,
-            "status": "awaiting_approval",
-        }
+    if discount_policy.decision == ApprovalDecision.REQUIRES_HUMAN:
+        auth_ref = board_auth_refs.get("apply_discount")
+        try:
+            gateway.board_auth_service.verify_and_consume(
+                authorization_ref=auth_ref,
+                agent_name="growth",
+                action_name="apply_discount",
+                parameters=discount_params,
+            )
+        except AuthorizationVerificationError:
+            req = gateway.board_auth_service.create_request(
+                agent_name="growth",
+                action_name="apply_discount",
+                parameters=discount_params,
+                reason=discount_policy.reason,
+            )
+            pending_reqs.append(req.model_dump(mode="json"))
+            gateway.audit_logger.log(
+                agent="growth",
+                action="apply_discount",
+                status="pending_approval",
+                details={"request_id": req.request_id, "discount_pct": str(discount_pct)},
+            )
+            return {
+                **state,
+                "pending_approval_requests": pending_reqs,
+                "status": "awaiting_approval",
+            }
 
     try:
         quotation = gateway.execute(
@@ -204,42 +227,64 @@ def prepare_quotation_node(state: GrowthState, gateway: ToolGateway) -> GrowthSt
 
 
 def dispatch_outreach_node(state: GrowthState, gateway: ToolGateway) -> GrowthState:
-    """Dispatch quotation and outreach email through the governance gateway."""
+    """Dispatch quotation and outreach email only with verifiable Board authorization."""
     email_draft = state["email_draft"]
+    if email_draft.get("status") == "sent" and state.get("execution_receipt_ids"):
+        return {**state, "status": "outreach_sent"}
+
     quotation = state["quotation"]
     lead = state["lead"]
-    approved = bool(state.get("approved", False))
-    run_id = state.get("run_id")
+    run_id = state.get("run_id") or "default"
+    board_auth_refs = dict(state.get("board_auth_refs", {}))
+    pending_reqs = list(state.get("pending_approval_requests", []))
+
+    quote_params = {
+        "quote_id": quotation["quote_id"],
+        "recipient_email": lead["contact_email"],
+        "total_amount": quotation["total_amount"],
+    }
+    email_params = {
+        "to": email_draft["to"],
+        "subject": email_draft["subject"],
+        "body": email_draft["body"],
+    }
 
     try:
         gateway.execute(
             agent_name="growth",
             tool_name="send_quotation",
             tool_fn=send_quotation,
-            parameters={
-                "quote_id": quotation["quote_id"],
-                "recipient_email": lead["contact_email"],
-                "total_amount": quotation["total_amount"],
-            },
-            approved=approved,
+            parameters=quote_params,
+            board_auth_ref=board_auth_refs.get("send_quotation"),
             run_id=run_id,
+            idempotency_key=quotation["quote_id"],
         )
         sent_result: dict[str, Any] = gateway.execute(
             agent_name="growth",
             tool_name="send_email",
             tool_fn=send_email,
-            parameters={
-                "to": email_draft["to"],
-                "subject": email_draft["subject"],
-                "body": email_draft["body"],
-            },
-            approved=approved,
+            parameters=email_params,
+            board_auth_ref=board_auth_refs.get("send_email"),
             run_id=run_id,
+            idempotency_key=quotation["quote_id"],
         )
-    except GovernanceBlockedError:
+    except (GovernanceBlockedError, AuthorizationVerificationError) as exc:
+        req_quote = gateway.board_auth_service.create_request(
+            agent_name="growth",
+            action_name="send_quotation",
+            parameters=quote_params,
+            reason=str(exc),
+        )
+        req_email = gateway.board_auth_service.create_request(
+            agent_name="growth",
+            action_name="send_email",
+            parameters=email_params,
+            reason=str(exc),
+        )
+        pending_reqs.extend([req_quote.model_dump(mode="json"), req_email.model_dump(mode="json")])
         return {
             **state,
-            "approval_required": True,
+            "pending_approval_requests": pending_reqs,
             "status": "awaiting_approval",
         }
     except Exception as exc:
@@ -249,18 +294,18 @@ def dispatch_outreach_node(state: GrowthState, gateway: ToolGateway) -> GrowthSt
             "error": str(exc),
         }
 
-    auth_refs = [
-        e.details["authorization_id"]
-        for e in gateway.audit_logger.events
-        if e.status == "executed" and "authorization_id" in e.details
-    ]
+    # Strictly scope receipts and authorization refs to THIS workflow and THIS agent.
+    scoped_receipts = gateway.get_receipts(workflow_id=run_id, agent_name="growth")
+    receipt_ids = [r.receipt_id for r in scoped_receipts]
+    auth_refs = [r.board_authorization_ref for r in scoped_receipts if r.board_authorization_ref]
+
     updated_quote = {**quotation, "status": "sent"}
     return {
         **state,
         "quotation": updated_quote,
         "email_draft": sent_result,
+        "execution_receipt_ids": receipt_ids,
         "authorization_references": auth_refs,
-        "approval_required": False,
         "status": "outreach_sent",
     }
 
@@ -270,12 +315,13 @@ def prepare_handoff_node(state: GrowthState, gateway: ToolGateway) -> GrowthStat
     if state.get("status") != "outreach_sent" or not state.get("customer_accepted"):
         return state
 
+    receipt_ids = state.get("execution_receipt_ids", [])
     auth_refs = state.get("authorization_references", [])
-    if not auth_refs:
+    if not receipt_ids or not auth_refs:
         return {
             **state,
             "status": "failed",
-            "error": "Missing authorization references for delivery handoff.",
+            "error": "Missing verifiable execution receipts or Board authorization references.",
         }
 
     lead = state["lead"]
@@ -298,8 +344,14 @@ def prepare_handoff_node(state: GrowthState, gateway: ToolGateway) -> GrowthStat
         customer_acceptance_status="accepted",
         evidence_references=evidence_refs,
         authorization_references=auth_refs,
+        execution_receipt_ids=receipt_ids,
         policy_version=POLICY_VERSION,
         summary=f"Accepted {qualification['recommended_tier']} proposal for {lead['company_name']}.",
+        quotation_fingerprint=fingerprint_parameters({
+            "quotation_id": quotation["quote_id"],
+            "price": str(quotation["total_amount"]),
+            "currency": quotation.get("currency", "USD"),
+        }),
     )
     handoff.validate_for_delivery()
 
@@ -307,7 +359,11 @@ def prepare_handoff_node(state: GrowthState, gateway: ToolGateway) -> GrowthStat
         agent="growth",
         action="emit_delivery_handoff",
         status="completed",
-        details={"handoff_id": handoff.handoff_id, "quotation_id": quotation["quote_id"]},
+        details={
+            "handoff_id": handoff.handoff_id,
+            "quotation_id": quotation["quote_id"],
+            "workflow_id": state["run_id"],
+        },
     )
 
     return {

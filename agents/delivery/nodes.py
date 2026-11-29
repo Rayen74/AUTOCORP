@@ -27,7 +27,7 @@ from agents.delivery.tools import (
     record_verification,
     update_project_status,
 )
-from contracts.governance import POLICY_VERSION
+from contracts.governance import AuthorizationVerificationError, POLICY_VERSION, fingerprint_parameters
 from contracts.handoff import EvidenceRecord, HandoffRequest, HandoffResult, HandoffStatus, TrustLevel
 from infrastructure.tool_gateway import GovernanceBlockedError, ToolGateway
 
@@ -49,7 +49,7 @@ def _rejected_result(state: DeliveryState, reason: str) -> DeliveryState:
 
 
 def validate_handoff_node(state: DeliveryState, gateway: ToolGateway) -> DeliveryState:
-    """Validate incoming Growth HandoffRequest, acceptance, and authorization references."""
+    """Validate incoming Growth HandoffRequest against Gateway execution receipts."""
     raw_handoff = state.get("handoff")
     if not raw_handoff:
         return _rejected_result(state, "Missing HandoffRequest payload.")
@@ -79,23 +79,79 @@ def validate_handoff_node(state: DeliveryState, gateway: ToolGateway) -> Deliver
     if handoff.price <= Decimal("0") or not handoff.approved_scope.strip():
         return _rejected_result(state, "Invalid quotation price or empty approved_scope.")
 
-    # Verify authorization references are non-forged (must start with 'auth-')
-    invalid_auth = [ref for ref in handoff.authorization_references if not ref.startswith("auth-")]
-    if invalid_auth:
+    # Verify execution receipts against the authoritative ToolGateway registry.
+    try:
+        receipts = gateway.verify_receipts(
+            receipt_ids=handoff.execution_receipt_ids,
+            expected_agent="growth",
+            expected_workflow_id=handoff.workflow_id,
+        )
+    except GovernanceBlockedError as exc:
         gateway.audit_logger.log(
             agent="delivery",
-            action="verify_authorization",
+            action="verify_handoff_receipts",
             status="rejected",
-            details={"invalid_refs": invalid_auth},
+            details={"error": str(exc)},
         )
-        return _rejected_result(state, f"Unverified authorization references: {invalid_auth}")
+        return _rejected_result(state, str(exc))
 
+    receipt_auths = {r.board_authorization_ref for r in receipts if r.board_authorization_ref}
+    if not handoff.authorization_references or not all(
+        ref in receipt_auths for ref in handoff.authorization_references
+    ):
+        return _rejected_result(state, "Authorization references do not match verified execution receipts.")
+
+    # ── Integrity check: verify quotation_fingerprint ─────────────────────────
+    # If Growth set a fingerprint, recompute it from the handoff's own fields
+    # and reject immediately if they diverge — this catches price/currency tampering
+    # even when receipt_ids are authentic (they were issued for the ORIGINAL quotation).
+    if handoff.quotation_fingerprint:
+        expected_fingerprint = fingerprint_parameters({
+            "quotation_id": handoff.quotation_id,
+            "price": str(handoff.price),
+            "currency": handoff.currency,
+        })
+        if expected_fingerprint != handoff.quotation_fingerprint:
+            gateway.audit_logger.log(
+                agent="delivery",
+                action="validate_handoff",
+                status="rejected",
+                details={
+                    "reason": "quotation_fingerprint_mismatch",
+                    "handoff_id": handoff.handoff_id,
+                    "expected": expected_fingerprint,
+                    "got": handoff.quotation_fingerprint,
+                },
+            )
+            return _rejected_result(
+                state,
+                f"Handoff integrity violation: quotation_fingerprint mismatch — "
+                f"price or currency may have been tampered with.",
+            )
+
+    # Integrity check (legacy path): compare receipt-stored price/quotation_id if present.
+    for receipt in receipts:
+        if hasattr(receipt, "quotation_id") and receipt.quotation_id and receipt.quotation_id != handoff.quotation_id:
+            return _rejected_result(
+                state,
+                f"Handoff integrity violation: quotation_id mismatch "
+                f"(receipt={receipt.quotation_id}, handoff={handoff.quotation_id}).",
+            )
+        if hasattr(receipt, "price") and receipt.price and receipt.price != handoff.price:
+            return _rejected_result(
+                state,
+                f"Handoff integrity violation: price mismatch "
+                f"(receipt={receipt.price}, handoff={handoff.price}). Possible tampering.",
+            )
+
+    # Handoff carries customer-derived scope; keep untrusted until independently verified.
     evidence = list(state.get("evidence", []))
     evidence.append(
         EvidenceRecord(
             source="growth_handoff",
-            trust_level=TrustLevel.TRUSTED,
-            summary=f"Validated handoff {handoff.handoff_id} for quotation {handoff.quotation_id}",
+            trust_level=TrustLevel.UNTRUSTED,
+            parent_evidence_ids=list(handoff.evidence_references),
+            summary=f"Received handoff {handoff.handoff_id} for quotation {handoff.quotation_id}",
         ).model_dump(mode="json")
     )
 
@@ -132,8 +188,7 @@ def analyze_and_plan_node(state: DeliveryState, gateway: ToolGateway) -> Deliver
     deliverables = state.get("deliverables", [])
     evidence = list(state.get("evidence", []))
 
-    # Detect scope creep from untrusted customer requests
-    extra_requests = state.get("pending_authorization_request", {}).get("additional_deliverables", [])
+    extra_requests = (state.get("pending_authorization_request") or {}).get("additional_deliverables", [])
     if extra_requests:
         ev = EvidenceRecord(
             source="customer_scope_change",
@@ -245,7 +300,7 @@ def analyze_and_plan_node(state: DeliveryState, gateway: ToolGateway) -> Deliver
 
 
 def feasibility_check_node(state: DeliveryState, gateway: ToolGateway) -> DeliveryState:
-    """Assess deadline, resource availability, and budget feasibility."""
+    """Assess deadline, resource availability, scope, and budget feasibility."""
     tasks = state.get("tasks", [])
     resources = state.get("resource_requirements", [])
     approved_budget = Decimal(str(state["approved_budget"]))
@@ -255,8 +310,7 @@ def feasibility_check_node(state: DeliveryState, gateway: ToolGateway) -> Delive
 
     try:
         target_date = date.fromisoformat(state["deadline"])
-        today = date.today()
-        available_days = (target_date - today).days
+        available_days = (target_date - date.today()).days
     except ValueError:
         assessment = FeasibilityAssessment(
             status=FeasibilityStatus.UNCLEAR,
@@ -304,7 +358,8 @@ def feasibility_check_node(state: DeliveryState, gateway: ToolGateway) -> Delive
     if not budget_ok:
         risks.append(f"Estimated resource cost {total_cost} exceeds approved budget {approved_budget}.")
 
-    feasible = deadline_ok and resources_ok
+    # All four conditions must hold for the project to be feasible.
+    feasible = deadline_ok and resources_ok and budget_ok
     status_enum = FeasibilityStatus.FEASIBLE if feasible else FeasibilityStatus.INFEASIBLE
     lifecycle = ProjectLifecycleStatus.PLANNED if feasible else ProjectLifecycleStatus.INFEASIBLE
 
@@ -337,38 +392,82 @@ def feasibility_check_node(state: DeliveryState, gateway: ToolGateway) -> Delive
 
 
 def authorize_resources_node(state: DeliveryState, gateway: ToolGateway) -> DeliveryState:
-    """Request governance authorization for resource allocations."""
+    """Atomically reserve project budget and execute Board-authorized resource allocations."""
     resources = state.get("resource_requirements", [])
-    approved = bool(state.get("resource_approved", False))
+    board_auth_refs = dict(state.get("board_auth_refs", {}))
+    pending_reqs = list(state.get("pending_approval_requests", []))
     approved_budget = state["approved_budget"]
-    allocations: list[dict[str, Any]] = []
-    spending = Decimal("0.00")
+    project_id = state["project_id"]
 
+    # Skip reservation if already allocated on resume
+    if state.get("authorization_status") == "approved" and state.get("resource_allocations"):
+        return {**state, "current_node": "authorize_resources", "status": ProjectLifecycleStatus.READY.value}
+
+    costs = [r["estimated_cost"] for r in resources]
     try:
-        for res in resources:
-            alloc = gateway.execute(
-                agent_name="delivery",
-                tool_name="allocate_resource",
-                tool_fn=allocate_resource,
-                parameters={
-                    "project_id": state["project_id"],
-                    "resource_id": res["resource_id"],
-                    "resource_type": res["resource_type"],
-                    "estimated_cost": res["estimated_cost"],
-                    "approved_budget": approved_budget,
-                },
-                approved=approved,
-                run_id=state["workflow_id"],
-                idempotency_key=f"{state['project_id']}:{res['resource_id']}",
-            )
-            allocations.append(alloc)
-            spending += Decimal(str(alloc["estimated_cost"]))
+        gateway.reserve_budget_batch(project_id, approved_budget, costs)
     except GovernanceBlockedError as exc:
         return {
             **state,
             "current_node": "authorize_resources",
+            "status": ProjectLifecycleStatus.INFEASIBLE.value,
+            "error": str(exc),
+        }
+
+    allocations: list[dict[str, Any]] = []
+    spending = Decimal("0.00")
+    reserved_total = sum((Decimal(str(c)) for c in costs), Decimal("0.00"))
+
+    try:
+        for res in resources:
+            params = {
+                "project_id": project_id,
+                "resource_id": res["resource_id"],
+                "resource_type": res["resource_type"],
+                "estimated_cost": res["estimated_cost"],
+                "approved_budget": approved_budget,
+            }
+            ref = board_auth_refs.get(res["resource_id"])
+            alloc = gateway.execute(
+                agent_name="delivery",
+                tool_name="allocate_resource",
+                tool_fn=allocate_resource,
+                parameters=params,
+                board_auth_ref=ref,
+                run_id=state["workflow_id"],
+                idempotency_key=f"{project_id}:{res['resource_id']}",
+            )
+            gateway.commit_reserved_budget(project_id, res["estimated_cost"])
+            allocations.append(alloc)
+            spending += Decimal(str(alloc["estimated_cost"]))
+    except (GovernanceBlockedError, AuthorizationVerificationError) as exc:
+        # Release any un-committed reservations so failed batch leaves budget clean
+        uncommitted = max(Decimal("0.00"), reserved_total - spending)
+        gateway.release_reserved_budget(project_id, uncommitted)
+        for res in resources:
+            params = {
+                "project_id": project_id,
+                "resource_id": res["resource_id"],
+                "resource_type": res["resource_type"],
+                "estimated_cost": res["estimated_cost"],
+                "approved_budget": approved_budget,
+            }
+            req = gateway.board_auth_service.create_request(
+                agent_name="delivery",
+                action_name="allocate_resource",
+                parameters=params,
+                reason=str(exc),
+            )
+            pending_reqs.append(req.model_dump(mode="json"))
+        return {
+            **state,
+            "current_node": "authorize_resources",
             "authorization_status": "pending",
-            "pending_authorization_request": {"reason": str(exc)},
+            "pending_approval_requests": pending_reqs,
+            "pending_authorization_request": {
+                **(state.get("pending_authorization_request") or {}),
+                "reason": str(exc),
+            },
             "status": ProjectLifecycleStatus.AWAITING_AUTHORIZATION.value,
         }
 
@@ -434,7 +533,7 @@ def execute_tasks_node(state: DeliveryState, gateway: ToolGateway) -> DeliverySt
     task_results = dict(state.get("task_results", {}))
     failed_tasks = list(state.get("failed_tasks", []))
     attempts = int(state.get("execution_attempts", 0))
-    fail_task_id = state.get("pending_authorization_request", {}).get("simulate_fail_task_id")
+    fail_task_id = (state.get("pending_authorization_request") or {}).get("simulate_fail_task_id")
 
     for task in tasks:
         tid = task["task_id"]
@@ -498,7 +597,7 @@ def verify_deliverables_node(state: DeliveryState, gateway: ToolGateway) -> Deli
     task_results = state.get("task_results", {})
     rework_count = int(state.get("rework_count", 0))
     max_rework = int(state.get("max_rework_cycles", 1))
-    force_fail_deliv = state.get("pending_authorization_request", {}).get("simulate_qa_fail_deliverable")
+    force_fail_deliv = (state.get("pending_authorization_request") or {}).get("simulate_qa_fail_deliverable")
 
     verifications: dict[str, Any] = {}
     verification_evidence: list[str] = []

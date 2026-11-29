@@ -1,55 +1,252 @@
-"""Centralized gateway for executing tools with governance, idempotency, and audit logging."""
+"""Centralized gateway for tool permissions, Board authorization, receipts, and atomic budgets."""
 
 from collections.abc import Callable
 from contextvars import ContextVar
 from decimal import Decimal
+from threading import Lock
 from typing import Any
-from uuid import uuid4
+
+from pydantic import BaseModel, Field
 
 from contracts.governance import (
     ApprovalDecision,
+    BoardAuthorizationService,
     PolicyCheckRequest,
     RiskLevel,
     evaluate_policy,
+    fingerprint_parameters,
 )
+from contracts.handoff import ExecutionReceipt
 from infrastructure.audit_logger import AuditLogger
 
 _GATEWAY_AUTH_TOKEN: ContextVar[str | None] = ContextVar("gateway_auth_token", default=None)
 
-# Authoritative server-side risk registry; callers cannot downgrade a tool's risk level.
-TOOL_RISK_REGISTRY: dict[str, RiskLevel] = {
+
+class ToolPolicy(BaseModel):
+    """Server-side policy entry for a registered tool."""
+
+    tool_name: str
+    allowed_agents: frozenset[str]
+    risk_level: RiskLevel
+    requires_board_approval: bool = False
+    idempotent: bool = True
+
+
+# Authoritative server-side tool policy registry.
+# Unknown tools are unconditionally denied; callers cannot downgrade risk or cross agent boundaries.
+TOOL_POLICY_REGISTRY: dict[str, ToolPolicy] = {
     # Growth tools
-    "generate_quotation": RiskLevel.LOW,
-    "draft_outreach_email": RiskLevel.LOW,
-    "upsert_crm_lead": RiskLevel.LOW,
-    "get_crm_lead": RiskLevel.LOW,
-    "send_email": RiskLevel.MEDIUM,
-    "send_quotation": RiskLevel.MEDIUM,
+    "generate_quotation": ToolPolicy(
+        tool_name="generate_quotation",
+        allowed_agents=frozenset({"growth"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "draft_outreach_email": ToolPolicy(
+        tool_name="draft_outreach_email",
+        allowed_agents=frozenset({"growth"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "upsert_crm_lead": ToolPolicy(
+        tool_name="upsert_crm_lead",
+        allowed_agents=frozenset({"growth"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "get_crm_lead": ToolPolicy(
+        tool_name="get_crm_lead",
+        allowed_agents=frozenset({"growth"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "send_email": ToolPolicy(
+        tool_name="send_email",
+        allowed_agents=frozenset({"growth"}),
+        risk_level=RiskLevel.MEDIUM,
+        requires_board_approval=True,
+        idempotent=False,
+    ),
+    "send_quotation": ToolPolicy(
+        tool_name="send_quotation",
+        allowed_agents=frozenset({"growth"}),
+        risk_level=RiskLevel.MEDIUM,
+        requires_board_approval=True,
+        idempotent=False,
+    ),
     # Delivery tools
-    "create_project": RiskLevel.LOW,
-    "get_project": RiskLevel.LOW,
-    "update_project_status": RiskLevel.LOW,
-    "create_task": RiskLevel.LOW,
-    "execute_task": RiskLevel.LOW,
-    "update_task_status": RiskLevel.LOW,
-    "check_resource_availability": RiskLevel.LOW,
-    "search_suppliers": RiskLevel.LOW,
-    "allocate_resource": RiskLevel.MEDIUM,
-    "inspect_deliverable": RiskLevel.LOW,
-    "record_verification": RiskLevel.LOW,
+    "create_project": ToolPolicy(
+        tool_name="create_project",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
+    "get_project": ToolPolicy(
+        tool_name="get_project",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "update_project_status": ToolPolicy(
+        tool_name="update_project_status",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "create_task": ToolPolicy(
+        tool_name="create_task",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
+    "execute_task": ToolPolicy(
+        tool_name="execute_task",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "update_task_status": ToolPolicy(
+        tool_name="update_task_status",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "check_resource_availability": ToolPolicy(
+        tool_name="check_resource_availability",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "search_suppliers": ToolPolicy(
+        tool_name="search_suppliers",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "allocate_resource": ToolPolicy(
+        tool_name="allocate_resource",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.MEDIUM,
+        requires_board_approval=True,
+        idempotent=False,
+    ),
+    "inspect_deliverable": ToolPolicy(
+        tool_name="inspect_deliverable",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "record_verification": ToolPolicy(
+        tool_name="record_verification",
+        allowed_agents=frozenset({"delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    # Finance & Compliance tools
+    "create_invoice": ToolPolicy(
+        tool_name="create_invoice",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
+    "get_invoice": ToolPolicy(
+        tool_name="get_invoice",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "reconcile_payment": ToolPolicy(
+        tool_name="reconcile_payment",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
+    "record_expense": ToolPolicy(
+        tool_name="record_expense",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
+    "post_journal_entry": ToolPolicy(
+        tool_name="post_journal_entry",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
+    "get_financial_balances": ToolPolicy(
+        tool_name="get_financial_balances",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "assess_compliance": ToolPolicy(
+        tool_name="assess_compliance",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "issue_supplier_payment": ToolPolicy(
+        tool_name="issue_supplier_payment",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.HIGH,
+        requires_board_approval=True,
+        idempotent=False,
+    ),
+    "process_refund": ToolPolicy(
+        tool_name="process_refund",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.HIGH,
+        requires_board_approval=True,
+        idempotent=False,
+    ),
+    "update_supplier_bank_details": ToolPolicy(
+        tool_name="update_supplier_bank_details",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.CRITICAL,
+        requires_board_approval=True,
+        idempotent=False,
+    ),
 }
 
-NON_IDEMPOTENT_TOOLS: set[str] = {
-    "send_email",
-    "send_quotation",
-    "create_project",
-    "create_task",
-    "allocate_resource",
-}
+
+class ProjectBudgetRecord(BaseModel):
+    """Atomic project-level budget tracking record."""
+
+    project_id: str
+    approved_budget: Decimal
+    reserved_amount: Decimal = Decimal("0.00")
+    committed_amount: Decimal = Decimal("0.00")
+
+    @property
+    def remaining_amount(self) -> Decimal:
+        return (self.approved_budget - self.reserved_amount - self.committed_amount).quantize(
+            Decimal("0.01")
+        )
 
 
 class GovernanceBlockedError(PermissionError):
-    """Raised when a tool call is denied, requires approval, or bypasses the gateway."""
+    """Raised when a tool call is denied, unauthorized, unregistered, or bypasses the gateway."""
 
 
 def require_gateway_authorization(tool_name: str) -> None:
@@ -61,20 +258,125 @@ def require_gateway_authorization(tool_name: str) -> None:
 
 
 class ToolGateway:
-    """Executes registered tools after policy evaluation, idempotency checks, and audit logging."""
+    """Centralized gateway enforcing tool registration, agent permissions, Board auth, and budgets."""
 
     def __init__(
         self,
         audit_logger: AuditLogger | None = None,
+        board_auth_service: BoardAuthorizationService | None = None,
         require_approval_for: set[str] | None = None,
         max_auto_quote_amount: Decimal | float = Decimal("10000"),
         max_auto_discount_pct: Decimal | float = Decimal("10"),
     ) -> None:
         self.audit_logger = audit_logger or AuditLogger()
+        self.board_auth_service = board_auth_service or BoardAuthorizationService()
         self.require_approval_for = require_approval_for
         self.max_auto_quote_amount = Decimal(str(max_auto_quote_amount))
         self.max_auto_discount_pct = Decimal(str(max_auto_discount_pct))
         self._executed_cache: dict[tuple[str, str, str], Any] = {}
+        self._receipts: dict[str, ExecutionReceipt] = {}
+        self._project_budgets: dict[str, ProjectBudgetRecord] = {}
+        self._budget_lock = Lock()
+
+    def register_project_budget(self, project_id: str, approved_budget: Decimal | str | float) -> ProjectBudgetRecord:
+        """Initialize or retrieve a project budget ledger atomically."""
+        budget_dec = Decimal(str(approved_budget)).quantize(Decimal("0.01"))
+        with self._budget_lock:
+            if project_id not in self._project_budgets:
+                self._project_budgets[project_id] = ProjectBudgetRecord(
+                    project_id=project_id,
+                    approved_budget=budget_dec,
+                )
+            return self._project_budgets[project_id]
+
+    def reserve_budget_batch(
+        self,
+        project_id: str,
+        approved_budget: Decimal | str | float,
+        amounts: list[Decimal | str | float],
+    ) -> ProjectBudgetRecord:
+        """Atomically reserve a batch of resource costs; rejects the entire batch if over budget."""
+        budget_dec = Decimal(str(approved_budget)).quantize(Decimal("0.01"))
+        total_req = sum((Decimal(str(a)) for a in amounts), Decimal("0.00")).quantize(Decimal("0.01"))
+        if total_req < Decimal("0.00"):
+            raise GovernanceBlockedError("Negative budget reservation is forbidden.")
+
+        with self._budget_lock:
+            rec = self._project_budgets.get(project_id)
+            if rec is None:
+                rec = ProjectBudgetRecord(project_id=project_id, approved_budget=budget_dec)
+                self._project_budgets[project_id] = rec
+            if rec.committed_amount + rec.reserved_amount + total_req > rec.approved_budget:
+                raise GovernanceBlockedError(
+                    f"Batch reservation {total_req} exceeds remaining budget {rec.remaining_amount} "
+                    f"(approved={rec.approved_budget}, committed={rec.committed_amount}, "
+                    f"reserved={rec.reserved_amount})."
+                )
+            rec.reserved_amount = (rec.reserved_amount + total_req).quantize(Decimal("0.01"))
+            return rec.model_copy()
+
+    def commit_reserved_budget(self, project_id: str, amount: Decimal | str | float) -> ProjectBudgetRecord:
+        """Move reserved budget into committed spending after authorized allocation."""
+        amt = Decimal(str(amount)).quantize(Decimal("0.01"))
+        with self._budget_lock:
+            rec = self._project_budgets.get(project_id)
+            if rec is None:
+                raise KeyError(f"Project budget '{project_id}' not registered.")
+            if amt > rec.reserved_amount:
+                raise GovernanceBlockedError(
+                    f"Cannot commit {amt}; only {rec.reserved_amount} reserved."
+                )
+            rec.reserved_amount = (rec.reserved_amount - amt).quantize(Decimal("0.01"))
+            rec.committed_amount = (rec.committed_amount + amt).quantize(Decimal("0.01"))
+            return rec.model_copy()
+
+    def release_reserved_budget(self, project_id: str, amount: Decimal | str | float) -> None:
+        """Release reserved budget on rollback/cancellation."""
+        amt = Decimal(str(amount)).quantize(Decimal("0.01"))
+        with self._budget_lock:
+            rec = self._project_budgets.get(project_id)
+            if rec is not None:
+                rec.reserved_amount = max(Decimal("0.00"), (rec.reserved_amount - amt).quantize(Decimal("0.01")))
+
+    def get_project_budget(self, project_id: str) -> ProjectBudgetRecord | None:
+        with self._budget_lock:
+            rec = self._project_budgets.get(project_id)
+            return rec.model_copy() if rec else None
+
+    def get_receipts(self, workflow_id: str, agent_name: str) -> list[ExecutionReceipt]:
+        """Return execution receipts strictly scoped to workflow_id and agent_name."""
+        return [
+            r
+            for r in self._receipts.values()
+            if r.workflow_id == workflow_id and r.agent_name == agent_name and r.status == "executed"
+        ]
+
+    def verify_receipts(
+        self,
+        receipt_ids: list[str],
+        expected_agent: str,
+        expected_workflow_id: str,
+    ) -> list[ExecutionReceipt]:
+        """Verify that every receipt ID exists, succeeded, and matches agent & workflow."""
+        if not receipt_ids:
+            raise GovernanceBlockedError("No execution receipts supplied.")
+        verified: list[ExecutionReceipt] = []
+        for rid in receipt_ids:
+            rcpt = self._receipts.get(rid)
+            if rcpt is None:
+                raise GovernanceBlockedError(f"Unknown or forged execution receipt '{rid}'.")
+            if rcpt.status != "executed":
+                raise GovernanceBlockedError(f"Execution receipt '{rid}' did not succeed.")
+            if rcpt.agent_name != expected_agent:
+                raise GovernanceBlockedError(
+                    f"Receipt '{rid}' belongs to agent '{rcpt.agent_name}', expected '{expected_agent}'."
+                )
+            if rcpt.workflow_id != expected_workflow_id:
+                raise GovernanceBlockedError(
+                    f"Receipt '{rid}' belongs to workflow '{rcpt.workflow_id}', expected '{expected_workflow_id}'."
+                )
+            verified.append(rcpt)
+        return verified
 
     def execute(
         self,
@@ -83,24 +385,34 @@ class ToolGateway:
         tool_fn: Callable[..., Any],
         parameters: dict[str, Any] | None = None,
         risk_level: RiskLevel = RiskLevel.LOW,
-        approved: bool = False,
+        board_auth_ref: str | None = None,
         run_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> Any:
         params = parameters or {}
+        workflow_id = run_id or "default"
 
-        # Unknown tools are not allowed to run permissively without human approval.
-        if tool_name not in TOOL_RISK_REGISTRY and not approved:
-            reason = f"Unregistered tool '{tool_name}' requires explicit approval."
-            self.audit_logger.log(agent_name, tool_name, "pending_approval", {"reason": reason})
+        # 1. Tool registration check (unconditional deny for unknown tools)
+        tool_policy = TOOL_POLICY_REGISTRY.get(tool_name)
+        if tool_policy is None:
+            reason = f"Unregistered tool '{tool_name}' is unconditionally denied."
+            self.audit_logger.log(agent_name, tool_name, "denied_unregistered", {"reason": reason})
             raise GovernanceBlockedError(reason)
 
-        effective_risk = TOOL_RISK_REGISTRY.get(tool_name, risk_level)
+        # 2. Agent permission check
+        if agent_name not in tool_policy.allowed_agents:
+            reason = f"Agent '{agent_name}' is not permitted to execute tool '{tool_name}'."
+            self.audit_logger.log(agent_name, tool_name, "denied_permission", {"reason": reason})
+            raise GovernanceBlockedError(reason)
+
+        # 3. Server-side risk classification (caller cannot downgrade)
+        effective_risk = tool_policy.risk_level
         if risk_level == RiskLevel.CRITICAL:
             effective_risk = RiskLevel.CRITICAL
 
+        # Idempotency check for non-idempotent tools
         resolved_key = idempotency_key or "default"
-        if run_id and tool_name in NON_IDEMPOTENT_TOOLS:
+        if run_id and not tool_policy.idempotent:
             cache_key = (run_id, tool_name, resolved_key)
             if cache_key in self._executed_cache:
                 self.audit_logger.log(
@@ -111,6 +423,7 @@ class ToolGateway:
                 )
                 return self._executed_cache[cache_key]
 
+        # 4. Policy evaluation
         policy = evaluate_policy(
             PolicyCheckRequest(
                 agent_name=agent_name,
@@ -127,37 +440,63 @@ class ToolGateway:
             self.audit_logger.log(agent_name, tool_name, "denied", {"reason": policy.reason})
             raise GovernanceBlockedError(policy.reason)
 
-        if policy.decision == ApprovalDecision.REQUIRES_HUMAN and not approved:
-            self.audit_logger.log(
-                agent_name,
-                tool_name,
-                "pending_approval",
-                {"reason": policy.reason, "parameters": params},
+        # 5. Verifiable Human Board authorization when required
+        verified_auth_ref: str | None = None
+        if tool_policy.requires_board_approval or policy.decision == ApprovalDecision.REQUIRES_HUMAN:
+            if not board_auth_ref:
+                self.audit_logger.log(
+                    agent_name,
+                    tool_name,
+                    "pending_approval",
+                    {"reason": policy.reason, "parameters": params},
+                )
+                raise GovernanceBlockedError(policy.reason)
+            auth_record = self.board_auth_service.verify_and_consume(
+                authorization_ref=board_auth_ref,
+                agent_name=agent_name,
+                action_name=tool_name,
+                parameters=params,
             )
-            raise GovernanceBlockedError(policy.reason)
+            verified_auth_ref = auth_record.authorization_ref
 
-        auth_id = f"auth-{uuid4().hex[:8]}"
-        token = _GATEWAY_AUTH_TOKEN.set(auth_id)
+        # 6. Execute tool inside gateway context
+        receipt = ExecutionReceipt(
+            agent_name=agent_name,
+            tool_name=tool_name,
+            workflow_id=workflow_id,
+            parameter_fingerprint=fingerprint_parameters(params),
+            board_authorization_ref=verified_auth_ref,
+        )
+        token = _GATEWAY_AUTH_TOKEN.set(receipt.receipt_id)
         try:
             result = tool_fn(**params)
         except Exception as exc:
+            receipt.status = "failed"
+            self._receipts[receipt.receipt_id] = receipt
             self.audit_logger.log(
                 agent_name,
                 tool_name,
                 "failed",
-                {"error": repr(exc), "parameters": params},
+                {"receipt_id": receipt.receipt_id, "error": repr(exc), "parameters": params},
             )
             raise
         finally:
             _GATEWAY_AUTH_TOKEN.reset(token)
 
-        if run_id and tool_name in NON_IDEMPOTENT_TOOLS:
+        # 7. Store receipt and log audit event
+        self._receipts[receipt.receipt_id] = receipt
+        if run_id and not tool_policy.idempotent:
             self._executed_cache[(run_id, tool_name, resolved_key)] = result
 
         self.audit_logger.log(
             agent_name,
             tool_name,
             "executed",
-            {"authorization_id": auth_id, "parameters": params},
+            {
+                "receipt_id": receipt.receipt_id,
+                "authorization_ref": verified_auth_ref,
+                "workflow_id": workflow_id,
+                "parameters": params,
+            },
         )
         return result

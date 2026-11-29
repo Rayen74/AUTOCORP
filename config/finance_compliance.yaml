@@ -1,0 +1,21 @@
+agent:
+  name: finance_compliance
+  description: Invoicing, payment reconciliation, bookkeeping, tax compliance, and financial risk detection.
+
+accounting:
+  base_currency: USD
+  tax_rates:
+    US: "0.00"
+    EU: "0.20"
+    UK: "0.20"
+
+governance:
+  max_auto_refund_usd: "500.00"
+  require_approval_for:
+    - issue_supplier_payment
+    - process_refund
+    - update_supplier_bank_details
+
+persistence:
+  state_dir: .data/finance_state
+  audit_log_path: .data/finance_audit.jsonl

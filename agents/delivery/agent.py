@@ -1,5 +1,6 @@
 """High-level DeliveryAgent wrapper coordinating config, graph execution, and persistence."""
 
+import inspect
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -50,12 +51,13 @@ class DeliveryAgent:
         self.graph = build_delivery_graph(self.gateway)
 
     def _invoke_graph(self, state: DeliveryState, workflow_id: str) -> DeliveryState:
-        try:
+        sig = inspect.signature(self.graph.invoke)
+        if "config" in sig.parameters:
             final_state: DeliveryState = self.graph.invoke(
                 state,
                 config={"configurable": {"thread_id": workflow_id}},
             )
-        except TypeError:
+        else:
             final_state = self.graph.invoke(state)
         self.state_store.save(workflow_id, dict(final_state))
         return final_state
@@ -63,7 +65,7 @@ class DeliveryAgent:
     def run(
         self,
         handoff: HandoffRequest | dict[str, Any],
-        resource_approved: bool = False,
+        board_auth_refs: dict[str, str] | None = None,
         workflow_id: str | None = None,
         extra_context: dict[str, Any] | None = None,
     ) -> DeliveryState:
@@ -76,7 +78,8 @@ class DeliveryAgent:
             "handoff": handoff_dict,
             "handoff_id": handoff_dict.get("handoff_id", f"ho-{uuid4().hex[:8]}"),
             "status": ProjectLifecycleStatus.RECEIVED.value,
-            "resource_approved": resource_approved,
+            "board_auth_refs": dict(board_auth_refs or {}),
+            "pending_approval_requests": [],
             "rework_count": 0,
             "max_rework_cycles": self.max_rework_cycles,
             "execution_attempts": 0,
@@ -88,7 +91,7 @@ class DeliveryAgent:
     def resume(
         self,
         workflow_id: str,
-        resource_approved: bool | None = None,
+        board_auth_refs: dict[str, str] | None = None,
         handoff_updates: dict[str, Any] | None = None,
         extra_context_updates: dict[str, Any] | None = None,
     ) -> DeliveryState:
@@ -98,6 +101,7 @@ class DeliveryAgent:
             raise KeyError(f"No saved Delivery state found for workflow_id '{workflow_id}'")
 
         updated_handoff = {**saved.get("handoff", {}), **(handoff_updates or {})}
+        merged_refs = {**saved.get("board_auth_refs", {}), **(board_auth_refs or {})}
         updated_extra = {
             **(saved.get("pending_authorization_request") or {}),
             **(extra_context_updates or {}),
@@ -105,11 +109,8 @@ class DeliveryAgent:
         next_state: DeliveryState = {  # type: ignore[typeddict-item]
             **saved,
             "handoff": updated_handoff,
-            "resource_approved": (
-                saved.get("resource_approved", False)
-                if resource_approved is None
-                else resource_approved
-            ),
+            "board_auth_refs": merged_refs,
+            "pending_approval_requests": [],
             "pending_authorization_request": updated_extra,
             "error": None,
         }

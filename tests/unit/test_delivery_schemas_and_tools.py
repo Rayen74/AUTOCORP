@@ -6,13 +6,11 @@ import pytest
 from agents.delivery.schemas import DeliveryResult, DeliveryTask, ProjectLifecycleStatus, TaskStatus
 from agents.delivery.tools import (
     allocate_resource,
-    check_resource_availability,
     create_project,
     create_task,
-    execute_task,
-    inspect_deliverable,
     search_suppliers,
 )
+from contracts.governance import BoardDecision
 from contracts.handoff import TrustLevel
 from infrastructure.audit_logger import AuditLogger
 from infrastructure.tool_gateway import GovernanceBlockedError, ToolGateway
@@ -27,41 +25,35 @@ def test_direct_calls_to_delivery_tools_blocked_without_gateway() -> None:
         allocate_resource("PRJ-1", "RES-01", "solutions_engineer", "250.00", "5000.00")
 
 
-def test_unregistered_tool_blocked_without_approval() -> None:
+def test_unregistered_tool_blocked_even_with_board_auth() -> None:
     gw = ToolGateway()
-    with pytest.raises(GovernanceBlockedError, match="Unregistered tool"):
-        gw.execute("delivery", "unknown_dangerous_tool", lambda: "boom")
+    req = gw.board_auth_service.create_request("delivery", "unknown_dangerous_tool", {})
+    auth = gw.board_auth_service.record_board_decision(req.request_id, BoardDecision.APPROVED, "board-1")
+    with pytest.raises(GovernanceBlockedError, match="unconditionally denied"):
+        gw.execute("delivery", "unknown_dangerous_tool", lambda: "boom", board_auth_ref=auth.authorization_ref)
 
 
-def test_allocate_resource_requires_approval_and_checks_budget() -> None:
+def test_allocate_resource_requires_board_approval_and_checks_budget() -> None:
     gw = ToolGateway()
+    params = {
+        "project_id": "PRJ-1",
+        "resource_id": "RES-01",
+        "resource_type": "solutions_engineer",
+        "estimated_cost": "500.00",
+        "approved_budget": "1000.00",
+    }
     with pytest.raises(GovernanceBlockedError):
-        gw.execute(
-            "delivery",
-            "allocate_resource",
-            allocate_resource,
-            {
-                "project_id": "PRJ-1",
-                "resource_id": "RES-01",
-                "resource_type": "solutions_engineer",
-                "estimated_cost": "500.00",
-                "approved_budget": "1000.00",
-            },
-            approved=False,
-        )
+        gw.execute("delivery", "allocate_resource", allocate_resource, params)
+
+    req = gw.board_auth_service.create_request("delivery", "allocate_resource", params)
+    auth = gw.board_auth_service.record_board_decision(req.request_id, BoardDecision.APPROVED, "board-1")
 
     res = gw.execute(
         "delivery",
         "allocate_resource",
         allocate_resource,
-        {
-            "project_id": "PRJ-1",
-            "resource_id": "RES-01",
-            "resource_type": "solutions_engineer",
-            "estimated_cost": "500.00",
-            "approved_budget": "1000.00",
-        },
-        approved=True,
+        params,
+        board_auth_ref=auth.authorization_ref,
         run_id="wf-1",
         idempotency_key="PRJ-1:RES-01",
     )

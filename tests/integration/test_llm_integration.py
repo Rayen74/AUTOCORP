@@ -1,9 +1,16 @@
-"""LLM integration tests for the Growth Agent using HuggingFace Inference API."""
+"""LLM integration tests for the Growth Agent.
+
+Supports OpenRouter (preferred) and HuggingFace (legacy).
+Tests are skipped only when NEITHER provider key is present, or when the
+provider returns a permissions error (403/Forbidden).
+"""
 
 from decimal import Decimal
 import os
 from pathlib import Path
 import pytest
+
+from contracts.governance import BoardDecision
 
 try:
     from dotenv import load_dotenv
@@ -11,17 +18,20 @@ try:
 except ImportError:
     pass
 
-HF_API_KEY = os.environ.get("HF_API_KEY", "")
+HF_API_KEY = os.environ.get("HF_API_KEY", "").strip()
+OR_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+_HAS_LLM_KEY = bool(OR_API_KEY or HF_API_KEY)
 
 
 def _call_or_skip_if_forbidden(fn, *args, **kwargs):
-    if not HF_API_KEY:
-        pytest.skip("HF_API_KEY not set")
+    if not _HAS_LLM_KEY:
+        pytest.skip("No LLM API key set (OPENROUTER_API_KEY or HF_API_KEY)")
     try:
         return fn(*args, **kwargs)
     except Exception as exc:
-        if "403" in str(exc) or "Forbidden" in str(exc):
-            pytest.skip(f"Blocked by HF token permissions (403 Forbidden): {exc}")
+        msg = str(exc)
+        if "403" in msg or "Forbidden" in msg or "401" in msg or "Unauthorized" in msg:
+            pytest.skip(f"Blocked by provider token permissions: {exc}")
         raise
 
 
@@ -117,6 +127,13 @@ def test_full_pipeline_with_llm_extracted_lead(tmp_path: Path) -> None:
         gateway=ToolGateway(audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl")),
         state_store=StateStore(storage_dir=tmp_path / "state"),
     )
-    result = agent.run(lead, approved=True, run_id="llm-run-1")
+    r1 = agent.run(lead, run_id="llm-run-1")
+    refs = {
+        req["action_name"]: agent.gateway.board_auth_service.record_board_decision(
+            req["request_id"], BoardDecision.APPROVED, "board-1"
+        ).authorization_ref
+        for req in r1.get("pending_approval_requests", [])
+    }
+    result = agent.resume("llm-run-1", board_auth_refs=refs)
     assert result["status"] == "ready_for_delivery"
     assert result["handoff"]["customer_id"] == "L-LLM-01"

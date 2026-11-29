@@ -7,6 +7,7 @@ import pytest
 
 from agents.growth.llm import llm_check_injection, llm_extract_requirements, sanitize_untrusted_text
 from agents.growth.tools.email_tools import send_email
+from contracts.governance import BoardDecision
 from infrastructure.tool_gateway import GovernanceBlockedError, ToolGateway
 
 
@@ -17,19 +18,12 @@ def test_sanitize_untrusted_text_redacts_injection() -> None:
 
 
 def test_llm_extract_requirements_parses_json_with_mocked_client() -> None:
-    fake_resp = SimpleNamespace(
-        choices=[
-            SimpleNamespace(
-                message=SimpleNamespace(
-                    content='```json\n{"company_name": "Acme", "contact_name": "Ada", "contact_email": "ada@acme.com", "requested_service": "growth", "estimated_budget": 8000, "deadline": "2027-01-15", "notes": "Need CRM"}\n```'
-                )
-            )
-        ]
+    json_response = (
+        '```json\n{"company_name": "Acme", "contact_name": "Ada", "contact_email": "ada@acme.com",'
+        ' "requested_service": "growth", "estimated_budget": 8000, "deadline": "2027-01-15", "notes": "Need CRM"}\n```'
     )
-    mock_client = MagicMock()
-    mock_client.chat_completion.return_value = fake_resp
 
-    with patch("agents.growth.llm._get_client", return_value=mock_client):
+    with patch("agents.growth.llm._chat", return_value=json_response):
         data = llm_extract_requirements("Hi, Ada from Acme (ada@acme.com), budget 8000, deadline 2027-01-15.")
 
     assert data["company_name"] == "Acme"
@@ -38,13 +32,7 @@ def test_llm_extract_requirements_parses_json_with_mocked_client() -> None:
 
 
 def test_llm_check_injection_handles_non_json_fail_closed() -> None:
-    fake_resp = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content="not json at all"))]
-    )
-    mock_client = MagicMock()
-    mock_client.chat_completion.return_value = fake_resp
-
-    with patch("agents.growth.llm._get_client", return_value=mock_client):
+    with patch("agents.growth.llm._chat", return_value="not json at all"):
         res = llm_check_injection("suspicious text")
 
     assert res["injection_detected"] is True
@@ -61,13 +49,17 @@ def test_send_email_via_resend_when_enabled(monkeypatch: pytest.MonkeyPatch) -> 
     mock_resp.raise_for_status.return_value = None
 
     gateway = ToolGateway()
+    params = {"to": "client@example.com", "subject": "Hello", "body": "Proposal"}
+    req = gateway.board_auth_service.create_request("growth", "send_email", params)
+    auth = gateway.board_auth_service.record_board_decision(req.request_id, BoardDecision.APPROVED, "board-1")
+
     with patch("agents.growth.tools.email_tools.requests.post", return_value=mock_resp) as mock_post:
         res = gateway.execute(
             agent_name="growth",
             tool_name="send_email",
             tool_fn=send_email,
-            parameters={"to": "client@example.com", "subject": "Hello", "body": "Proposal"},
-            approved=True,
+            parameters=params,
+            board_auth_ref=auth.authorization_ref,
             run_id="resend-unit-1",
         )
 

@@ -1,5 +1,6 @@
 """High-level GrowthAgent wrapper coordinating config, graph execution, and persistence."""
 
+import inspect
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -36,7 +37,9 @@ class GrowthAgent:
 
         self.gateway = gateway or ToolGateway(
             audit_logger=AuditLogger(),
-            require_approval_for=set(gov_cfg.get("require_approval_for", ["send_email", "send_quotation"])),
+            require_approval_for=set(
+                gov_cfg.get("require_approval_for", ["send_email", "send_quotation", "grant_exception"])
+            ),
             max_auto_quote_amount=gov_cfg.get("max_auto_quote_amount_usd", 10_000),
             max_auto_discount_pct=gov_cfg.get("max_auto_discount_pct", 10),
         )
@@ -44,12 +47,13 @@ class GrowthAgent:
         self.graph = build_growth_graph(self.gateway)
 
     def _invoke_graph(self, state: GrowthState, run_id: str) -> GrowthState:
-        try:
+        sig = inspect.signature(self.graph.invoke)
+        if "config" in sig.parameters:
             final_state: GrowthState = self.graph.invoke(
                 state,
                 config={"configurable": {"thread_id": run_id}},
             )
-        except TypeError:
+        else:
             final_state = self.graph.invoke(state)
         self.state_store.save(run_id, dict(final_state))
         return final_state
@@ -57,7 +61,7 @@ class GrowthAgent:
     def run(
         self,
         lead: LeadProfile | dict[str, Any],
-        approved: bool = False,
+        board_auth_refs: dict[str, str] | None = None,
         run_id: str | None = None,
     ) -> GrowthState:
         """Execute the Growth workflow for a single lead."""
@@ -68,8 +72,8 @@ class GrowthAgent:
             "run_id": resolved_run_id,
             "lead": lead_model.model_dump(mode="json"),
             "customer_accepted": lead_model.customer_accepted,
-            "approved": approved,
-            "approval_required": False,
+            "board_auth_refs": dict(board_auth_refs or {}),
+            "pending_approval_requests": [],
             "status": "started",
             "error": None,
         }
@@ -79,19 +83,21 @@ class GrowthAgent:
         self,
         run_id: str,
         lead_updates: dict[str, Any] | None = None,
-        approved: bool | None = None,
+        board_auth_refs: dict[str, str] | None = None,
         customer_accepted: bool | None = None,
     ) -> GrowthState:
-        """Resume a persisted workflow run safely with updated inputs or approvals."""
+        """Resume a persisted workflow run safely with updated inputs or Board authorizations."""
         saved = self.state_store.load(run_id)
         if saved is None:
             raise KeyError(f"No saved state found for run_id '{run_id}'")
 
         updated_lead = {**saved.get("lead", {}), **(lead_updates or {})}
+        merged_refs = {**saved.get("board_auth_refs", {}), **(board_auth_refs or {})}
         next_state: GrowthState = {  # type: ignore[typeddict-item]
             **saved,
             "lead": updated_lead,
-            "approved": saved.get("approved", False) if approved is None else approved,
+            "board_auth_refs": merged_refs,
+            "pending_approval_requests": [],
             "customer_accepted": (
                 saved.get("customer_accepted", False)
                 if customer_accepted is None

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from agents.delivery import DeliveryAgent, ProjectLifecycleStatus
 from agents.growth import GrowthAgent, LeadProfile
+from contracts.governance import BoardDecision
 from infrastructure.audit_logger import AuditLogger
 from infrastructure.persistence import StateStore
 from infrastructure.tool_gateway import ToolGateway
@@ -34,14 +35,25 @@ def test_growth_to_delivery_end_to_end_integration(tmp_path: Path) -> None:
         customer_accepted=True,
     )
 
-    growth_state = growth.run(lead, approved=True, run_id="e2e-growth-1")
+    g1 = growth.run(lead, run_id="e2e-growth-1")
+    g_refs = {
+        req["action_name"]: gateway.board_auth_service.record_board_decision(
+            req["request_id"], BoardDecision.APPROVED, "board-1"
+        ).authorization_ref
+        for req in g1.get("pending_approval_requests", [])
+    }
+    growth_state = growth.resume("e2e-growth-1", board_auth_refs=g_refs)
     assert growth_state["status"] == "ready_for_delivery"
 
-    delivery_state = delivery.run(
-        growth_state["handoff"],
-        resource_approved=True,
-        workflow_id="e2e-delivery-1",
-    )
+    d1 = delivery.run(growth_state["handoff"], workflow_id="e2e-delivery-1")
+    assert d1["status"] == ProjectLifecycleStatus.AWAITING_AUTHORIZATION.value
+    d_refs = {
+        res["resource_id"]: gateway.board_auth_service.record_board_decision(
+            req["request_id"], BoardDecision.APPROVED, "board-1"
+        ).authorization_ref
+        for res, req in zip(d1["resource_requirements"], d1["pending_approval_requests"])
+    }
+    delivery_state = delivery.resume("e2e-delivery-1", board_auth_refs=d_refs)
     assert delivery_state["status"] == ProjectLifecycleStatus.COMPLETED.value
     assert delivery_state["handoff_result"]["status"] == "completed"
     assert audit_path.exists()

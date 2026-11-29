@@ -47,9 +47,10 @@ class DeliveryState(TypedDict, total=False):
     # Governance information
     policy_version: str
     authorization_references: list[str]
+    board_auth_refs: dict[str, str]
+    pending_approval_requests: list[dict[str, Any]]
     pending_authorization_request: dict[str, Any] | None
     authorization_status: str
-    resource_approved: bool
     spending_total: str
 
     # Evidence & audit information
