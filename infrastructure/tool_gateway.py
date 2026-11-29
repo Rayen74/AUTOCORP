@@ -227,6 +227,63 @@ TOOL_POLICY_REGISTRY: dict[str, ToolPolicy] = {
         requires_board_approval=True,
         idempotent=False,
     ),
+    # Fraud & Disputes Specialist tools (read-only inspection + investigation/hold controls)
+    "inspect_invoice_records": ToolPolicy(
+        tool_name="inspect_invoice_records",
+        allowed_agents=frozenset({"fraud_disputes"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "inspect_payment_records": ToolPolicy(
+        tool_name="inspect_payment_records",
+        allowed_agents=frozenset({"fraud_disputes"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "inspect_supplier_records": ToolPolicy(
+        tool_name="inspect_supplier_records",
+        allowed_agents=frozenset({"fraud_disputes"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "inspect_ledger_entries": ToolPolicy(
+        tool_name="inspect_ledger_entries",
+        allowed_agents=frozenset({"fraud_disputes"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "inspect_delivery_records": ToolPolicy(
+        tool_name="inspect_delivery_records",
+        allowed_agents=frozenset({"fraud_disputes"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "inspect_quotation_records": ToolPolicy(
+        tool_name="inspect_quotation_records",
+        allowed_agents=frozenset({"fraud_disputes"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "record_investigation_finding": ToolPolicy(
+        tool_name="record_investigation_finding",
+        allowed_agents=frozenset({"fraud_disputes"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
+    "recommend_transaction_hold": ToolPolicy(
+        tool_name="recommend_transaction_hold",
+        allowed_agents=frozenset({"fraud_disputes"}),
+        risk_level=RiskLevel.MEDIUM,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
 }
 
 

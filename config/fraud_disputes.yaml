@@ -1,0 +1,17 @@
+agent:
+  name: fraud_disputes
+  description: Financial security, transaction-risk assessment, invoice/payment fraud detection, and dispute investigation.
+
+governance:
+  monthly_escalation_limit: 5
+  blocking_authority_enabled: true
+  max_investigation_loops: 3
+
+risk_rules:
+  require_bank_verification_on_change: true
+  allow_identical_amount_different_invoice_ref: true
+  max_urgent_payment_amount_without_record: "0.00"
+
+persistence:
+  state_dir: .data/fraud_disputes_state
+  audit_log_path: .data/fraud_disputes_audit.jsonl

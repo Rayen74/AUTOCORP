@@ -76,16 +76,26 @@ class AuthorizationVerificationError(PermissionError):
     """Raised when a Board authorization reference is invalid, expired, mismatched, or consumed."""
 
 
+class EscalationQuotaExceededError(PermissionError):
+    """Raised when the shared monthly Human Board escalation quota is exhausted."""
+
+
 class BoardAuthorizationService:
     """Authoritative server-side store for Human Board approval requests and decisions.
 
     Agents may submit pending requests; only the trusted Board controller may record decisions.
     """
 
-    def __init__(self, policy_version: str = POLICY_VERSION) -> None:
+    def __init__(
+        self,
+        policy_version: str = POLICY_VERSION,
+        monthly_escalation_limit: int = 5,
+    ) -> None:
         self.policy_version = policy_version
+        self.monthly_escalation_limit = monthly_escalation_limit
         self._requests: dict[str, ApprovalRequest] = {}
         self._authorizations: dict[str, BoardAuthorization] = {}
+        self._monthly_escalations: dict[str, list[str]] = {}
         self._lock = Lock()
 
     def create_request(
@@ -189,6 +199,48 @@ class BoardAuthorizationService:
     def get_authorization(self, authorization_ref: str) -> BoardAuthorization | None:
         """Inspect an authorization record (read-only)."""
         return self._authorizations.get(authorization_ref)
+
+    @staticmethod
+    def _current_month_key() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m")
+
+    def get_escalation_count(self, month_key: str | None = None) -> int:
+        """Return number of Board escalations used in the given (or current) month."""
+        key = month_key or self._current_month_key()
+        with self._lock:
+            return len(self._monthly_escalations.get(key, []))
+
+    def remaining_escalations(self, month_key: str | None = None) -> int:
+        """Return remaining Board escalations allowed in the given (or current) month."""
+        used = self.get_escalation_count(month_key)
+        return max(0, self.monthly_escalation_limit - used)
+
+    def submit_escalation(
+        self,
+        agent_name: str,
+        action_name: str,
+        parameters: dict[str, Any],
+        reason: str = "",
+        month_key: str | None = None,
+    ) -> ApprovalRequest:
+        """Submit a Board escalation while strictly enforcing the shared monthly quota."""
+        key = month_key or self._current_month_key()
+        with self._lock:
+            used = len(self._monthly_escalations.get(key, []))
+            if used >= self.monthly_escalation_limit:
+                raise EscalationQuotaExceededError(
+                    f"Monthly Board escalation quota exhausted ({used}/{self.monthly_escalation_limit} used for {key})."
+                )
+            req = ApprovalRequest(
+                agent_name=agent_name,
+                action_name=action_name,
+                parameter_fingerprint=fingerprint_parameters(parameters),
+                policy_version=self.policy_version,
+                reason=reason,
+            )
+            self._requests[req.request_id] = req
+            self._monthly_escalations.setdefault(key, []).append(req.request_id)
+            return req
 
 
 class PolicyCheckRequest(BaseModel):
