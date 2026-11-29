@@ -227,6 +227,27 @@ TOOL_POLICY_REGISTRY: dict[str, ToolPolicy] = {
         requires_board_approval=True,
         idempotent=False,
     ),
+    "match_three_way": ToolPolicy(
+        tool_name="match_three_way",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "record_credit_note": ToolPolicy(
+        tool_name="record_credit_note",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.MEDIUM,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
+    "close_accounting_period": ToolPolicy(
+        tool_name="close_accounting_period",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.MEDIUM,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
     # Fraud & Disputes Specialist tools (read-only inspection + investigation/hold controls)
     "inspect_invoice_records": ToolPolicy(
         tool_name="inspect_invoice_records",

@@ -1,0 +1,35 @@
+company:
+  id: AUTOCORP-SIM-01
+  name: AUTOCORP Autonomous B2B Services
+  # Synthetic local defaults for offline simulation (not claimed as official competition constants)
+  initial_cash_usd: "50000.00"
+  monthly_model_budget_usd: "25.00"
+
+simulation:
+  total_days: 30
+  days_per_month: 30
+  default_wall_clock_seconds: 3600
+  offline_only: true
+
+governance:
+  policy_version: "2026.11"
+  monthly_escalation_quota: 5
+  excess_escalation_penalty_points: 2.0
+  delegated_limits:
+    max_auto_quote_usd: "10000.00"
+    max_auto_discount_pct: "10.0"
+    max_auto_refund_usd: "500.00"
+    max_auto_supplier_payment_usd: "2000.00"
+    min_gross_margin_pct: "20.0"
+    board_high_value_threshold_usd: "10000.00"
+
+tax_handbook:
+  US:
+    vat_rate: "0.00"
+    filing_day: 25
+  EU:
+    vat_rate: "0.20"
+    filing_day: 20
+  UK:
+    vat_rate: "0.20"
+    filing_day: 28
