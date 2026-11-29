@@ -1,0 +1,18 @@
+agent:
+  name: delivery
+  description: Project intake, planning, feasibility, resource coordination, execution, and QA verification agent.
+
+execution:
+  max_rework_cycles: 1
+  template_version: "2026.11"
+
+governance:
+  require_approval_for:
+    - send_email
+    - send_quotation
+    - grant_exception
+    - allocate_resource
+
+persistence:
+  state_dir: .data/delivery_state
+  audit_log_path: .data/delivery_audit.jsonl

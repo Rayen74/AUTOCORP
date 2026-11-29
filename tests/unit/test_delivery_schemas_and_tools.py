@@ -1,0 +1,117 @@
+"""Unit tests for Delivery schemas, tools, and governance enforcement."""
+
+from decimal import Decimal
+import pytest
+
+from agents.delivery.schemas import DeliveryResult, DeliveryTask, ProjectLifecycleStatus, TaskStatus
+from agents.delivery.tools import (
+    allocate_resource,
+    check_resource_availability,
+    create_project,
+    create_task,
+    execute_task,
+    inspect_deliverable,
+    search_suppliers,
+)
+from contracts.handoff import TrustLevel
+from infrastructure.audit_logger import AuditLogger
+from infrastructure.tool_gateway import GovernanceBlockedError, ToolGateway
+
+
+def test_direct_calls_to_delivery_tools_blocked_without_gateway() -> None:
+    with pytest.raises(GovernanceBlockedError):
+        create_project("ho-1", "C-1", "Q-1", "2027-03-01", ["Training"], "5000")
+    with pytest.raises(GovernanceBlockedError):
+        create_task("T-01", "PRJ-1", "Training", "Deliver training")
+    with pytest.raises(GovernanceBlockedError):
+        allocate_resource("PRJ-1", "RES-01", "solutions_engineer", "250.00", "5000.00")
+
+
+def test_unregistered_tool_blocked_without_approval() -> None:
+    gw = ToolGateway()
+    with pytest.raises(GovernanceBlockedError, match="Unregistered tool"):
+        gw.execute("delivery", "unknown_dangerous_tool", lambda: "boom")
+
+
+def test_allocate_resource_requires_approval_and_checks_budget() -> None:
+    gw = ToolGateway()
+    with pytest.raises(GovernanceBlockedError):
+        gw.execute(
+            "delivery",
+            "allocate_resource",
+            allocate_resource,
+            {
+                "project_id": "PRJ-1",
+                "resource_id": "RES-01",
+                "resource_type": "solutions_engineer",
+                "estimated_cost": "500.00",
+                "approved_budget": "1000.00",
+            },
+            approved=False,
+        )
+
+    res = gw.execute(
+        "delivery",
+        "allocate_resource",
+        allocate_resource,
+        {
+            "project_id": "PRJ-1",
+            "resource_id": "RES-01",
+            "resource_type": "solutions_engineer",
+            "estimated_cost": "500.00",
+            "approved_budget": "1000.00",
+        },
+        approved=True,
+        run_id="wf-1",
+        idempotency_key="PRJ-1:RES-01",
+    )
+    assert res["status"] == "allocated"
+
+
+def test_idempotency_key_allows_multiple_tasks_in_same_workflow() -> None:
+    logger = AuditLogger()
+    gw = ToolGateway(audit_logger=logger)
+    t1 = gw.execute(
+        "delivery",
+        "create_task",
+        create_task,
+        {"task_id": "T-01", "project_id": "PRJ-1", "deliverable": "Training", "title": "T1"},
+        run_id="wf-multi",
+        idempotency_key="PRJ-1:T-01",
+    )
+    t2 = gw.execute(
+        "delivery",
+        "create_task",
+        create_task,
+        {"task_id": "T-02", "project_id": "PRJ-1", "deliverable": "CRM integration", "title": "T2"},
+        run_id="wf-multi",
+        idempotency_key="PRJ-1:T-02",
+    )
+    assert t1["task_id"] == "T-01"
+    assert t2["task_id"] == "T-02"
+
+
+def test_search_suppliers_tags_output_untrusted() -> None:
+    gw = ToolGateway()
+    res = gw.execute("delivery", "search_suppliers", search_suppliers, {"resource_type": "ai_architect"})
+    assert res["suppliers"][0]["trust_level"] == TrustLevel.UNTRUSTED.value
+
+
+def test_delivery_schemas_use_enums_and_decimal() -> None:
+    task = DeliveryTask(
+        task_id="T-01",
+        project_id="PRJ-1",
+        deliverable="Training",
+        title="Deliver training",
+        description="Run session",
+        expected_output="Sign-off",
+    )
+    assert task.status == TaskStatus.PENDING
+    res = DeliveryResult(
+        project_id="PRJ-1",
+        handoff_id="ho-1",
+        final_status=ProjectLifecycleStatus.COMPLETED,
+        actual_costs=Decimal("250.00"),
+        completion_summary="Done",
+    )
+    assert res.actual_costs == Decimal("250.00")

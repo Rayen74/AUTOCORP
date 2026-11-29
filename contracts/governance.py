@@ -47,7 +47,12 @@ def evaluate_policy(
     max_auto_discount_pct: Decimal | float = Decimal("10"),
 ) -> PolicyCheckResult:
     """Evaluate governance policy for an agent action."""
-    protected = require_approval_for or {"send_email", "send_quotation", "grant_exception"}
+    protected = require_approval_for or {
+        "send_email",
+        "send_quotation",
+        "grant_exception",
+        "allocate_resource",
+    }
     max_quote = Decimal(str(max_auto_quote_amount))
     max_discount = Decimal(str(max_auto_discount_pct))
 
@@ -89,6 +94,24 @@ def evaluate_policy(
                 decision=ApprovalDecision.REQUIRES_HUMAN,
                 reason=f"Amount {amount_dec} exceeds auto-approval threshold ({max_quote}).",
                 matched_rule="quote_amount_threshold",
+            )
+
+    estimated_cost = request.parameters.get("estimated_cost")
+    approved_budget = request.parameters.get("approved_budget")
+    if estimated_cost is not None and approved_budget is not None:
+        cost_dec = Decimal(str(estimated_cost))
+        budget_dec = Decimal(str(approved_budget))
+        if cost_dec < Decimal("0"):
+            return PolicyCheckResult(
+                decision=ApprovalDecision.DENIED,
+                reason="Negative resource cost is invalid.",
+                matched_rule="invalid_resource_cost",
+            )
+        if cost_dec > budget_dec:
+            return PolicyCheckResult(
+                decision=ApprovalDecision.REQUIRES_HUMAN,
+                reason=f"Resource cost {cost_dec} exceeds approved project budget ({budget_dec}).",
+                matched_rule="resource_budget_exceeded",
             )
 
     return PolicyCheckResult(
