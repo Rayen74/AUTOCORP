@@ -81,6 +81,7 @@ def test_tool_gateway_logs_tool_failure() -> None:
     def failing_tool(**kwargs):
         raise TimeoutError("CRM timeout")
 
+    gateway.register_tool("upsert_crm_lead", failing_tool, allow_override=True)
     with pytest.raises(TimeoutError):
         gateway.execute("growth", "upsert_crm_lead", failing_tool, {"lead_id": "L-1"})
 

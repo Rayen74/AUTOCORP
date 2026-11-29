@@ -58,9 +58,22 @@ def _active_provider() -> str:
     return "huggingface"
 
 
+_ACTIVE_BUDGET_TRACKER: Any | None = None
+
+
+def set_llm_budget_tracker(tracker: Any | None) -> None:
+    """Bind an optional ModelBudgetTracker to track real LLM call costs."""
+    global _ACTIVE_BUDGET_TRACKER
+    _ACTIVE_BUDGET_TRACKER = tracker
+
+
 def _chat(messages: list[dict], max_tokens: int = 512, temperature: float = 0.1) -> str:
     """Send messages to the active provider and return the assistant text."""
     provider = _active_provider()
+    reservation: Any | None = None
+    if _ACTIVE_BUDGET_TRACKER is not None:
+        reservation = _ACTIVE_BUDGET_TRACKER.reserve("0.0100")
+
     if provider == "openrouter":
         client = _openrouter_client()
         model = os.environ.get("OPENROUTER_MODEL", _OR_DEFAULT_MODEL)
@@ -74,15 +87,32 @@ def _chat(messages: list[dict], max_tokens: int = 512, temperature: float = 0.1)
                 "X-Title": "AUTOCORP Growth Agent",
             },
         )
-        return resp.choices[0].message.content.strip()
     else:
         client = _hf_client()
+        model = os.environ.get("HF_MODEL", _HF_DEFAULT_MODEL)
         resp = client.chat_completion(
             messages=messages,
             max_tokens=max_tokens,
             temperature=temperature,
         )
-        return resp.choices[0].message.content.strip()
+
+    if _ACTIVE_BUDGET_TRACKER is not None and reservation is not None:
+        usage = getattr(resp, "usage", None)
+        p_tok = int(getattr(usage, "prompt_tokens", 100) or 100)
+        c_tok = int(getattr(usage, "completion_tokens", 100) or 100)
+        cost = round((p_tok + c_tok) * 0.000002, 4)
+        _ACTIVE_BUDGET_TRACKER.commit(
+            agent_name="growth",
+            model_name=model,
+            provider=provider,
+            sim_day=1,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            cost_usd=str(cost),
+            reservation=reservation,
+        )
+
+    return resp.choices[0].message.content.strip()
 
 
 # ── Public helpers ───────────────────────────────────────────────────────────

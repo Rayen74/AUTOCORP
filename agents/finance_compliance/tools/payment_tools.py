@@ -9,12 +9,26 @@ from infrastructure.tool_gateway import require_gateway_authorization
 
 _PAYMENTS: dict[str, PaymentRecord] = {}
 _TX_REFS: set[str] = set()
+_ACTIVE_BANK_RAIL: Any | None = None
+
+
+def set_active_bank_rail(bank_rail: Any | None) -> None:
+    """Bind the authoritative BankRailAdapter for settlement verification."""
+    global _ACTIVE_BANK_RAIL
+    _ACTIVE_BANK_RAIL = bank_rail
+
+
+def get_active_bank_rail() -> Any | None:
+    """Return the currently bound BankRailAdapter, if any."""
+    return _ACTIVE_BANK_RAIL
 
 
 def reset_payment_store() -> None:
     """Clear in-memory payment store (for isolated tests)."""
+    global _ACTIVE_BANK_RAIL
     _PAYMENTS.clear()
     _TX_REFS.clear()
+    _ACTIVE_BANK_RAIL = None
 
 
 def reconcile_payment(
@@ -65,6 +79,21 @@ def reconcile_payment(
         _PAYMENTS[rec.payment_id] = rec
         _TX_REFS.add(transaction_ref)
         return rec.model_dump(mode="json")
+
+    if settlement_status == "settled" and _ACTIVE_BANK_RAIL is not None:
+        bank_tx = _ACTIVE_BANK_RAIL.get_transaction(transaction_ref)
+        if bank_tx is None or bank_tx.get("settlement_status") != "settled":
+            raise ValueError(
+                f"Settlement rejected: transaction '{transaction_ref}' is not settled on authoritative BankRail."
+            )
+        if Decimal(str(bank_tx.get("amount", "0"))).quantize(Decimal("0.01")) != amt_dec:
+            raise ValueError(
+                f"Settlement rejected: BankRail amount {bank_tx.get('amount')} != claimed {amt_dec}."
+            )
+        if bank_tx.get("currency") != currency:
+            raise ValueError(
+                f"Settlement rejected: BankRail currency {bank_tx.get('currency')} != claimed {currency}."
+            )
 
     discrepancies: list[str] = []
     if amt_dec != inv.total_amount:

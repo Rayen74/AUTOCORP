@@ -149,6 +149,15 @@ class EscalationQuotaExceededError(PermissionError):
     """Raised when the shared monthly Human Board escalation quota is exhausted."""
 
 
+REGISTERED_BOARD_MEMBERS: frozenset[str] = frozenset({
+    "board-chair-1",
+    "board-member-1",
+    "board-member-2",
+    "board-1",
+    "board-test-1",
+})
+
+
 class BoardAuthorizationService:
     """Authoritative server-side store for Human Board approval requests and decisions.
 
@@ -161,11 +170,15 @@ class BoardAuthorizationService:
         monthly_escalation_limit: int = 5,
         excess_penalty_points: float = 0.0,
         company_id: str = "AUTOCORP-SIM-01",
+        registered_board_members: frozenset[str] | None = None,
     ) -> None:
         self.policy_version = policy_version
         self.monthly_escalation_limit = monthly_escalation_limit
         self.excess_penalty_points = excess_penalty_points
         self.company_id = company_id
+        self.registered_board_members = (
+            registered_board_members if registered_board_members is not None else REGISTERED_BOARD_MEMBERS
+        )
         self._requests: dict[str, ApprovalRequest] = {}
         self._authorizations: dict[str, BoardAuthorization] = {}
         self._monthly_escalations: dict[str, list[str]] = {}
@@ -208,8 +221,13 @@ class BoardAuthorizationService:
         """Record an explicit Human Board decision for a pending request."""
         if decision == BoardDecision.PENDING:
             raise ValueError("Board decision must be APPROVED or DENIED.")
-        if not board_member_id.strip():
+        member = board_member_id.strip()
+        if not member:
             raise ValueError("board_member_id is required.")
+        if member not in self.registered_board_members:
+            raise AuthorizationVerificationError(
+                f"Unregistered or unauthorized Board member identity '{member}'."
+            )
 
         with self._lock:
             req = self._requests.get(request_id)

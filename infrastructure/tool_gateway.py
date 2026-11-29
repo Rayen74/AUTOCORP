@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from contextvars import ContextVar
 from decimal import Decimal
+import importlib
 from threading import Lock
 from typing import Any
 
@@ -248,6 +249,34 @@ TOOL_POLICY_REGISTRY: dict[str, ToolPolicy] = {
         requires_board_approval=False,
         idempotent=False,
     ),
+    "initialize_opening_balance": ToolPolicy(
+        tool_name="initialize_opening_balance",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=True,
+    ),
+    "create_delegation_envelope": ToolPolicy(
+        tool_name="create_delegation_envelope",
+        allowed_agents=frozenset({"finance_compliance"}),
+        risk_level=RiskLevel.MEDIUM,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
+    "request_financial_delegation": ToolPolicy(
+        tool_name="request_financial_delegation",
+        allowed_agents=frozenset({"growth", "delivery"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
+    "commit_financial_spending": ToolPolicy(
+        tool_name="commit_financial_spending",
+        allowed_agents=frozenset({"growth", "delivery", "finance_compliance"}),
+        risk_level=RiskLevel.LOW,
+        requires_board_approval=False,
+        idempotent=False,
+    ),
     # Fraud & Disputes Specialist tools (read-only inspection + investigation/hold controls)
     "inspect_invoice_records": ToolPolicy(
         tool_name="inspect_invoice_records",
@@ -308,6 +337,71 @@ TOOL_POLICY_REGISTRY: dict[str, ToolPolicy] = {
 }
 
 
+_CANONICAL_TOOL_SPECS: dict[str, tuple[str, str]] = {
+    # Growth
+    "generate_quotation": ("agents.growth.tools.quotation_tools", "generate_quotation"),
+    "draft_outreach_email": ("agents.growth.tools.email_tools", "draft_outreach_email"),
+    "upsert_crm_lead": ("agents.growth.tools.crm_tools", "upsert_crm_lead"),
+    "get_crm_lead": ("agents.growth.tools.crm_tools", "get_crm_lead"),
+    "send_email": ("agents.growth.tools.email_tools", "send_email"),
+    "send_quotation": ("agents.growth.tools.quotation_tools", "send_quotation"),
+    # Delivery
+    "create_project": ("agents.delivery.tools.project_tools", "create_project"),
+    "get_project": ("agents.delivery.tools.project_tools", "get_project"),
+    "update_project_status": ("agents.delivery.tools.project_tools", "update_project_status"),
+    "create_task": ("agents.delivery.tools.task_tools", "create_task"),
+    "execute_task": ("agents.delivery.tools.task_tools", "execute_task"),
+    "update_task_status": ("agents.delivery.tools.task_tools", "update_task_status"),
+    "check_resource_availability": ("agents.delivery.tools.resource_tools", "check_resource_availability"),
+    "search_suppliers": ("agents.delivery.tools.resource_tools", "search_suppliers"),
+    "allocate_resource": ("agents.delivery.tools.resource_tools", "allocate_resource"),
+    "inspect_deliverable": ("agents.delivery.tools.verification_tools", "inspect_deliverable"),
+    "record_verification": ("agents.delivery.tools.verification_tools", "record_verification"),
+    # Finance & Compliance
+    "create_invoice": ("agents.finance_compliance.tools.invoice_tools", "create_invoice"),
+    "get_invoice": ("agents.finance_compliance.tools.invoice_tools", "get_invoice"),
+    "reconcile_payment": ("agents.finance_compliance.tools.payment_tools", "reconcile_payment"),
+    "record_expense": ("agents.finance_compliance.tools.ledger_tools", "record_expense"),
+    "post_journal_entry": ("agents.finance_compliance.tools.ledger_tools", "post_journal_entry"),
+    "get_financial_balances": ("agents.finance_compliance.tools.ledger_tools", "get_financial_balances"),
+    "assess_compliance": ("agents.finance_compliance.tools.compliance_tools", "assess_compliance"),
+    "issue_supplier_payment": ("agents.finance_compliance.tools.ledger_tools", "issue_supplier_payment"),
+    "process_refund": ("agents.finance_compliance.tools.payment_tools", "process_refund"),
+    "update_supplier_bank_details": ("agents.finance_compliance.tools.ledger_tools", "update_supplier_bank_details"),
+    "match_three_way": ("agents.finance_compliance.erp_accounting", "match_three_way"),
+    "record_credit_note": ("agents.finance_compliance.erp_accounting", "record_credit_note"),
+    "close_accounting_period": ("agents.finance_compliance.erp_accounting", "close_accounting_period"),
+    "initialize_opening_balance": ("agents.finance_compliance.tools.ledger_tools", "initialize_opening_balance"),
+    "create_delegation_envelope": ("agents.finance_compliance.delegation", "create_delegation_envelope"),
+    "request_financial_delegation": ("agents.finance_compliance.delegation", "request_financial_delegation"),
+    "commit_financial_spending": ("agents.finance_compliance.delegation", "commit_financial_spending"),
+    # Fraud & Disputes
+    "inspect_invoice_records": ("agents.fraud_disputes.tools", "inspect_invoice_records"),
+    "inspect_payment_records": ("agents.fraud_disputes.tools", "inspect_payment_records"),
+    "inspect_supplier_records": ("agents.fraud_disputes.tools", "inspect_supplier_records"),
+    "inspect_ledger_entries": ("agents.fraud_disputes.tools", "inspect_ledger_entries"),
+    "inspect_delivery_records": ("agents.fraud_disputes.tools", "inspect_delivery_records"),
+    "inspect_quotation_records": ("agents.fraud_disputes.tools", "inspect_quotation_records"),
+    "record_investigation_finding": ("agents.fraud_disputes.tools", "record_investigation_finding"),
+    "recommend_transaction_hold": ("agents.fraud_disputes.tools", "recommend_transaction_hold"),
+}
+_CANONICAL_TOOL_CACHE: dict[str, Callable[..., Any]] = {}
+
+
+def resolve_canonical_tool(tool_name: str) -> Callable[..., Any] | None:
+    """Resolve the authoritative server-side callable for a registered tool."""
+    if tool_name in _CANONICAL_TOOL_CACHE:
+        return _CANONICAL_TOOL_CACHE[tool_name]
+    spec = _CANONICAL_TOOL_SPECS.get(tool_name)
+    if spec is None:
+        return None
+    mod_name, attr_name = spec
+    mod = importlib.import_module(mod_name)
+    fn = getattr(mod, attr_name)
+    _CANONICAL_TOOL_CACHE[tool_name] = fn
+    return fn
+
+
 class ProjectBudgetRecord(BaseModel):
     """Atomic project-level budget tracking record."""
 
@@ -355,6 +449,26 @@ class ToolGateway:
         self._receipts: dict[str, ExecutionReceipt] = {}
         self._project_budgets: dict[str, ProjectBudgetRecord] = {}
         self._budget_lock = Lock()
+        self._tool_overrides: dict[str, Callable[..., Any]] = {}
+
+    def register_tool(
+        self,
+        tool_name: str,
+        tool_fn: Callable[..., Any],
+        allow_override: bool = False,
+    ) -> None:
+        """Register or override a tool callable on this gateway instance (primarily for testing)."""
+        if tool_name in _CANONICAL_TOOL_SPECS and not allow_override:
+            raise GovernanceBlockedError(
+                f"Cannot override canonical tool '{tool_name}' without allow_override=True."
+            )
+        self._tool_overrides[tool_name] = tool_fn
+
+    def resolve_tool_callable(self, tool_name: str) -> Callable[..., Any] | None:
+        """Return the registered callable for tool_name, preferring explicit overrides."""
+        if tool_name in self._tool_overrides:
+            return self._tool_overrides[tool_name]
+        return resolve_canonical_tool(tool_name)
 
     def register_project_budget(self, project_id: str, approved_budget: Decimal | str | float) -> ProjectBudgetRecord:
         """Initialize or retrieve a project budget ledger atomically."""
@@ -460,7 +574,7 @@ class ToolGateway:
         self,
         agent_name: str,
         tool_name: str,
-        tool_fn: Callable[..., Any],
+        tool_fn: Callable[..., Any] | None = None,
         parameters: dict[str, Any] | None = None,
         risk_level: RiskLevel = RiskLevel.LOW,
         board_auth_ref: str | None = None,
@@ -537,7 +651,18 @@ class ToolGateway:
             )
             verified_auth_ref = auth_record.authorization_ref
 
-        # 6. Execute tool inside gateway context
+        # 6. Resolve canonical callable and reject substitution
+        canonical_fn = self.resolve_tool_callable(tool_name)
+        if canonical_fn is None:
+            reason = f"No canonical callable registered for tool '{tool_name}'."
+            self.audit_logger.log(agent_name, tool_name, "denied_no_callable", {"reason": reason})
+            raise GovernanceBlockedError(reason)
+        if tool_fn is not None and tool_fn is not canonical_fn and tool_name not in self._tool_overrides:
+            reason = f"Caller-supplied callable for '{tool_name}' rejected: does not match canonical registry."
+            self.audit_logger.log(agent_name, tool_name, "denied_callable_substitution", {"reason": reason})
+            raise GovernanceBlockedError(reason)
+
+        # 7. Execute canonical tool inside gateway context
         receipt = ExecutionReceipt(
             agent_name=agent_name,
             tool_name=tool_name,
@@ -547,7 +672,7 @@ class ToolGateway:
         )
         token = _GATEWAY_AUTH_TOKEN.set(receipt.receipt_id)
         try:
-            result = tool_fn(**params)
+            result = canonical_fn(**params)
         except Exception as exc:
             receipt.status = "failed"
             self._receipts[receipt.receipt_id] = receipt

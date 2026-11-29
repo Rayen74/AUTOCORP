@@ -5,7 +5,7 @@ AUTOCORP is implemented as a stateful **LangGraph `StateGraph`** coordinating fo
 Rather than a fixed sequential chain, incoming events are routed conditionally, commercial validations fan out in parallel (Delivery feasibility + Finance commercial margin) and join in a version-checked aggregator, commercial conflicts enter a bounded recalculation subworkflow, and sensitive actions interrupt for authenticated Board decisions.
 
 ## 2. 30-Day Simulation Results (Offline Synthetic Run)
-- **Simulated Days Completed:** 30 (Month 2)
+- **Simulated Days Completed:** 30 (Month 1)
 - **Initial Capital (Synthetic Default):** $50000.00
 - **Final Cash:** $68000.00
 - **Revenue:** $15000.00
@@ -14,7 +14,7 @@ Rather than a fixed sequential chain, incoming events are routed conditionally, 
 - **Delivered Projects:** 2 (Failed: 0)
 - **Customer Satisfaction:** 4.8/5.0
 - **Model Usage:** $0.02 / $25.00 (11 calls)
-- **Audit Events Recorded:** 194
+- **Audit Events Recorded:** 195
 
 ## 3. Human Board Escalation Metrics
 - **Standard Quota:** 4 / 5
@@ -33,7 +33,7 @@ Rather than a fixed sequential chain, incoming events are routed conditionally, 
 | Legitimate Accepted | 4 | 4 | — |
 | Disputes Resolved | 1 | 0 | — |
 | Final Cash | $68000.00 | $68000.00 | — |
-| Elapsed Time (s) | 0.241 | 0.204 | — |
+| Elapsed Time (s) | 0.35 | 0.277 | — |
 
 ## 5. Bonus Evidence Matrix
 | Specialist | Domain depth /4 | Integration /3 | Evidence /3 | Total /10 | Unproven items |
@@ -42,7 +42,7 @@ Rather than a fixed sequential chain, incoming events are routed conditionally, 
 | ERP & Accounting | Measured (`erp_accounting.py`) | Measured (`company/graph.py`, `ToolGateway`) | Measured (`test_erp_accounting_pack.py`) | Jury-evaluated | Multi-currency FX revaluation |
 
 ## 6. Automated Test Evidence
-- `Full pytest suite verified (see test output).`
+- `110 passed, 1 skipped in 8.64s`
 
 ## 7. Responsible-AI Note
 - **Autonomous Decisions:** Agents may qualify leads, plan delivery, validate margins, issue verified invoices, reconcile settled bank records, and place temporary fraud holds within delegated policy limits.

@@ -78,6 +78,42 @@ def get_financial_balances() -> dict[str, str]:
     return {k: str(v.quantize(Decimal("0.01"))) for k, v in _BALANCES.items()}
 
 
+def initialize_opening_balance(
+    amount: Decimal | str | float,
+    equity_account: str = "owners_equity",
+    reference_id: str = "OPENING-BALANCE-001",
+) -> dict[str, Any]:
+    """Post the opening cash/equity journal entry idempotently so BankRail and ledger reconcile."""
+    require_gateway_authorization("initialize_opening_balance")
+
+    amt_dec = Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if amt_dec < Decimal("0.00"):
+        raise ValueError("Opening balance cannot be negative.")
+
+    if reference_id in _POSTED_REFS:
+        return {
+            "status": "already_initialized",
+            "reference_id": reference_id,
+            "cash": str(_BALANCES["cash"].quantize(Decimal("0.01"))),
+            "equity_account": equity_account,
+        }
+
+    entry = post_journal_entry(
+        reference_id=reference_id,
+        description=f"Opening capital balance ({amt_dec} USD)",
+        lines=[
+            {"account": "cash", "debit": str(amt_dec), "credit": "0.00"},
+            {"account": equity_account, "debit": "0.00", "credit": str(amt_dec)},
+        ],
+    )
+    return {
+        "status": "initialized",
+        "reference_id": reference_id,
+        "amount": str(amt_dec),
+        "entry": entry,
+    }
+
+
 def record_expense(
     supplier_id: str,
     supplier_invoice_ref: str,

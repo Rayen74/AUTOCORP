@@ -22,8 +22,10 @@ class EvidenceRecord(BaseModel):
 
     reference_id: str = Field(default_factory=lambda: f"ev-{uuid4().hex[:8]}")
     source: str
+    source_type: str = "internal"
     trust_level: TrustLevel = TrustLevel.UNTRUSTED
     summary: str
+    content_hash: str | None = None
     parent_evidence_ids: list[str] = Field(default_factory=list)
     verified_by: str | None = None
     captured_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -46,20 +48,40 @@ def derive_evidence(
     )
 
 
+# Registered authoritative internal verification sources (caller strings outside this set cannot promote trust)
+AUTHORITATIVE_VERIFICATION_SOURCES = frozenset({
+    "bank_rail",
+    "authoritative_simulator_records",
+    "ledger_store",
+    "board_authorization_service",
+    "delivery_qa_verification",
+    "supplier_marketplace",
+})
+
+
 def promote_evidence_trust(
     record: EvidenceRecord,
     authoritative_source: str,
     verifier: str,
+    authoritative_ref: str = "",
 ) -> EvidenceRecord:
-    """Promote evidence to TRUSTED only after independent verification against an authoritative source."""
-    if not authoritative_source.strip() or not verifier.strip():
+    """Promote evidence to TRUSTED only via a registered authoritative source & verification reference."""
+    src = authoritative_source.strip()
+    ver = verifier.strip()
+    if not src or not ver:
         raise ValueError("Independent authoritative_source and verifier are required for promotion.")
+    if src not in AUTHORITATIVE_VERIFICATION_SOURCES:
+        raise PermissionError(
+            f"Source '{src}' is not a registered authoritative verification source."
+        )
+    if not authoritative_ref.strip():
+        raise ValueError("An authoritative verification reference (authoritative_ref) is required for trust promotion.")
     return EvidenceRecord(
-        source=f"{record.source} (verified:{authoritative_source})",
+        source=f"{record.source} (verified:{src}:{authoritative_ref})",
         trust_level=TrustLevel.TRUSTED,
         summary=record.summary,
         parent_evidence_ids=[record.reference_id],
-        verified_by=verifier,
+        verified_by=ver,
     )
 
 

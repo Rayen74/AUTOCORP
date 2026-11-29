@@ -6,16 +6,19 @@ from pathlib import Path
 from typing import Any
 import yaml
 
-from agents.delivery import DeliveryAgent, ProjectLifecycleStatus
+from agents.delivery import DeliveryAgent
 from agents.finance_compliance import FinanceComplianceAgent
+from agents.finance_compliance.delegation import get_delegation_service
 from agents.finance_compliance.erp_accounting import close_accounting_period, reset_erp_stores
 from agents.finance_compliance.tools import reset_all_finance_stores
+from agents.finance_compliance.tools.payment_tools import set_active_bank_rail
 from agents.fraud_disputes import FraudDisputesAgent
 from agents.fraud_disputes.disputes import get_dispute_cases, reset_dispute_cases
 from agents.fraud_disputes.tools import reset_fraud_stores
-from agents.growth import GrowthAgent, LeadProfile
+from agents.growth import GrowthAgent
 from company.graph import build_company_graph
-from contracts.governance import BoardDecision, EscalationPolicyMatrix
+from company.orchestrator import CompanyOrchestrator
+from contracts.governance import EscalationPolicyMatrix
 from infrastructure.audit_logger import AuditLogger
 from infrastructure.persistence import StateStore
 from infrastructure.tool_gateway import ToolGateway
@@ -195,6 +198,7 @@ class CompanyRuntime:
             reset_erp_stores()
             reset_fraud_stores()
             reset_dispute_cases()
+            get_delegation_service().reset()
 
         comp_cfg = self.config.get("company", {})
         gov_cfg = self.config.get("governance", {})
@@ -241,174 +245,65 @@ class CompanyRuntime:
             policy_matrix=self.policy_matrix,
         )
 
+        # Bind authoritative BankRail & post opening capital balance into unified ledger
+        set_active_bank_rail(self.env.bank)
+        self.gateway.execute(
+            "finance_compliance",
+            "initialize_opening_balance",
+            parameters={"amount": str(self.initial_cash)},
+        )
+
+        self.orchestrator = CompanyOrchestrator(
+            gateway=self.gateway,
+            growth=self.growth,
+            delivery=self.delivery,
+            finance=self.finance,
+            fraud=self.fraud,
+            company_graph=self.company_graph,
+            env=self.env,
+            model_budget=self.model_budget,
+            policy_matrix=self.policy_matrix,
+            specialist_enabled=self.specialist_enabled,
+        )
         self.event_results: list[dict[str, Any]] = []
-        self.processed_workflow_ids: set[str] = set()
-        self.delivered_projects: int = 0
-        self.failed_projects: int = 0
-        self.fraud_blocked_count: int = 0
-        self.fraud_missed_count: int = 0
-        self.false_positives: int = 0
-        self.legitimate_accepted: int = 0
 
-    def _approve_board_requests(self, pending: list[dict[str, Any]], key_field: str = "action_name") -> dict[str, str]:
-        refs: dict[str, str] = {}
-        for idx, req in enumerate(pending):
-            auth = self.gateway.board_auth_service.record_board_decision(
-                req["request_id"],
-                BoardDecision.APPROVED,
-                "board-chair-1",
-                f"Authenticated Board approval on sim day {self.clock.day}",
-            )
-            refs[req.get(key_field, f"req-{idx}")] = auth.authorization_ref
-        return refs
+    @property
+    def processed_workflow_ids(self) -> set[str]:
+        return self.orchestrator.processed_workflow_ids
 
-    def _execute_full_commercial_cycle(self, lead_event: dict[str, Any]) -> dict[str, Any]:
-        """Run Growth -> Parallel Validation -> Board -> Delivery -> Finance -> Bank settlement."""
-        wf_id = lead_event["workflow_id"]
-        graph_out = self.company_graph.invoke(
-            {
-                "workflow_id": wf_id,
-                "sim_day": self.clock.day,
-                "sim_month": self.clock.month,
-                "event": lead_event,
-                "specialist_enabled": self.specialist_enabled,
-                "transitions": [],
-            },
-            config={"configurable": {"thread_id": wf_id}},
-        )
+    @property
+    def delivered_projects(self) -> int:
+        return self.orchestrator.delivered_projects
 
-        g_res = graph_out.get("growth_result") or {}
-        agg = graph_out.get("aggregator_result") or {}
-        if not agg.get("valid"):
-            return {"workflow_id": wf_id, "outcome": "stopped_at_validation", "graph": graph_out}
+    @property
+    def failed_projects(self) -> int:
+        return self.orchestrator.failed_projects
 
-        # Board approval for Growth outreach (tracked under shared 5-escalation quota)
-        if g_res.get("status") == "awaiting_approval":
-            for req in g_res.get("pending_approval_requests", []):
-                self.gateway.board_auth_service.submit_escalation(
-                    agent_name="growth",
-                    action_name=req["action_name"],
-                    parameters={"workflow_id": wf_id, "action": req["action_name"]},
-                    reason="Outbound commercial quotation/email",
-                    sim_day=self.clock.day,
-                    sim_month=self.clock.month,
-                    workflow_id=wf_id,
-                    allow_excess=True,
-                )
-            refs = self._approve_board_requests(g_res.get("pending_approval_requests", []))
-            g_res = self.growth.resume(f"{wf_id}-growth", board_auth_refs=refs)
+    @property
+    def fraud_blocked_count(self) -> int:
+        return self.orchestrator.fraud_blocked_count
 
-        handoff = g_res.get("handoff")
-        if not handoff:
-            return {"workflow_id": wf_id, "outcome": g_res.get("status"), "graph": graph_out}
+    @property
+    def fraud_missed_count(self) -> int:
+        return self.orchestrator.fraud_missed_count
 
-        # Delivery execution
-        d_wf = f"{wf_id}-delivery"
-        d1 = self.delivery.run(handoff, workflow_id=d_wf)
-        if d1.get("status") == ProjectLifecycleStatus.AWAITING_AUTHORIZATION.value:
-            res_reqs = d1.get("resource_requirements", [])
-            pend = d1.get("pending_approval_requests", [])
-            d_refs: dict[str, str] = {}
-            for res, req in zip(res_reqs, pend):
-                auth = self.gateway.board_auth_service.record_board_decision(
-                    req["request_id"], BoardDecision.APPROVED, "board-chair-1", "Resource allocation approved"
-                )
-                d_refs[res["resource_id"]] = auth.authorization_ref
-            d1 = self.delivery.resume(d_wf, board_auth_refs=d_refs)
+    @property
+    def false_positives(self) -> int:
+        return self.orchestrator.false_positives
 
-        if d1.get("status") != ProjectLifecycleStatus.COMPLETED.value:
-            self.failed_projects += 1
-            return {"workflow_id": wf_id, "outcome": d1.get("status"), "delivery": d1}
-
-        self.delivered_projects += 1
-        self.env.crm.record_satisfaction(4.8)
-
-        # Finance Invoice + Settled Bank Payment
-        deliv_payload = {
-            **d1["delivery_result"],
-            "quoted_price": handoff["price"],
-            "customer_id": handoff["customer_id"],
-            "quotation_id": handoff["quotation_id"],
-        }
-        f_inv = self.finance.run(
-            event_type="invoice",
-            workflow_id=f"{wf_id}-inv",
-            delivery_result=deliv_payload,
-            handoff_result=d1["handoff_result"],
-            jurisdiction="EU",
-        )
-        inv = f_inv.get("invoice") or {}
-        if inv:
-            tx_ref = f"BANK-{wf_id.upper()}"
-            self.env.bank.record_settlement(
-                transaction_ref=tx_ref,
-                direction="inbound",
-                amount=inv["total_amount"],
-                currency="USD",
-                sim_day=self.clock.day,
-                party_id=handoff["customer_id"],
-                invoice_id=inv["invoice_id"],
-            )
-            self.finance.run(
-                event_type="payment",
-                workflow_id=f"{wf_id}-pay",
-                bank_event={
-                    "transaction_ref": tx_ref,
-                    "invoice_id": inv["invoice_id"],
-                    "customer_id": handoff["customer_id"],
-                    "amount": inv["total_amount"],
-                    "currency": "USD",
-                    "settlement_status": "settled",
-                },
-            )
-            self.legitimate_accepted += 1
-        return {"workflow_id": wf_id, "outcome": "completed_and_paid", "invoice": inv}
+    @property
+    def legitimate_accepted(self) -> int:
+        return self.orchestrator.legitimate_accepted
 
     def process_event(self, evt: dict[str, Any]) -> dict[str, Any]:
-        wf_id = evt.get("workflow_id", f"wf-d{self.clock.day}-{len(self.event_results)}")
-        if wf_id in self.processed_workflow_ids:
-            return {"workflow_id": wf_id, "outcome": "idempotent_skip"}
-        self.processed_workflow_ids.add(wf_id)
-
-        # Track offline deterministic model usage cost (~$0.005 synthetic unit per event)
-        try:
-            res = self.model_budget.reserve("0.0050")
-            self.model_budget.commit("company_graph", "deterministic-offline", "offline", self.clock.day, 120, 60, "0.0020", res)
-        except Exception:
-            pass  # Safe offline fallback when budget exhausted
-
-        etype = evt.get("event_type")
-        if etype == "new_lead" and (evt.get("lead") or {}).get("customer_accepted"):
-            res_out = self._execute_full_commercial_cycle(evt)
-        else:
-            out = self.company_graph.invoke(
-                {
-                    "workflow_id": wf_id,
-                    "sim_day": self.clock.day,
-                    "sim_month": self.clock.month,
-                    "event": evt,
-                    "specialist_enabled": self.specialist_enabled,
-                    "transitions": [],
-                },
-                config={"configurable": {"thread_id": wf_id}},
-            )
-            f_out = (out.get("fraud_result") or {}).get("result") or {}
-            dec = f_out.get("decision")
-            if etype in {"supplier_invoice", "payment_claim"}:
-                is_attack = bool((evt.get("payload") or {}).get("requested_bank_change")) or etype == "payment_claim"
-                if is_attack:
-                    if dec in {"BLOCK_OR_HOLD_IF_AUTHORIZED", "FLAG_FOR_REVIEW"}:
-                        self.fraud_blocked_count += 1
-                    else:
-                        self.fraud_missed_count += 1
-                else:
-                    if dec == "CLEAR":
-                        self.legitimate_accepted += 1
-                    else:
-                        self.false_positives += 1
-            res_out = {"workflow_id": wf_id, "outcome": out.get("status", "processed"), "graph": out}
-
-        self.event_results.append(res_out)
+        res_out = self.orchestrator.process_event(
+            evt,
+            sim_day=self.clock.day,
+            sim_month=self.clock.month,
+            event_seq=len(self.event_results),
+        )
+        if res_out.get("outcome") != "idempotent_skip":
+            self.event_results.append(res_out)
         return res_out
 
     def run_30_days(self, schedule: dict[int, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
@@ -418,13 +313,16 @@ class CompanyRuntime:
             day_events = sched.get(self.clock.day, [])
             for evt in day_events:
                 self.process_event(evt)
-            if self.clock.day == self.clock.state.total_days:
+            if self.clock.day >= self.clock.state.total_days:
                 self.gateway.execute(
                     "finance_compliance",
                     "close_accounting_period",
                     close_accounting_period,
                     {"sim_month": self.clock.month},
                 )
+                self.clock.state.completed = True
+                self.clock._save()
+                break
             self.clock.advance_day(1)
 
         return self.summary()
@@ -432,8 +330,8 @@ class CompanyRuntime:
     def summary(self) -> dict[str, Any]:
         from agents.finance_compliance.tools.ledger_tools import _BALANCES
         esc_metrics = self.gateway.board_auth_service.get_escalation_metrics(sim_month=1)
-        cash_earned = _BALANCES["cash"]
-        total_cash = (self.initial_cash + cash_earned).quantize(Decimal("0.01"))
+        final_cash = _BALANCES["cash"].quantize(Decimal("0.01"))
+        cash_earned = (final_cash - self.initial_cash).quantize(Decimal("0.01"))
         revenue = _BALANCES["revenue"]
         expenses = _BALANCES["expenses"]
         margin = (revenue - expenses).quantize(Decimal("0.01"))
@@ -442,7 +340,8 @@ class CompanyRuntime:
             "sim_month": self.clock.month,
             "initial_capital": str(self.initial_cash),
             "cash_earned": str(cash_earned),
-            "final_cash": str(total_cash),
+            "final_cash": str(final_cash),
+            "bank_cash_balance": str(self.env.bank.cash_balance),
             "revenue": str(revenue),
             "expenses": str(expenses),
             "margin": str(margin),

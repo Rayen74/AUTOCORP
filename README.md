@@ -6,9 +6,13 @@ Modular multi-agent automation platform with governance gates, centralized tool 
 
 - `agents/growth/`: Growth agent (`GrowthAgent`), LangGraph workflow, state, prompts, schemas, LLM intake (`llm.py`), and tools (`email_tools`, `crm_tools`, `quotation_tools`).
 - `agents/delivery/`: Delivery agent (`DeliveryAgent`), LangGraph workflow, state, deliverable-to-task templates, schemas, and simulated tool adapters (`project_tools`, `task_tools`, `resource_tools`, `verification_tools`).
-- `contracts/`: Shared `handoff` (`HandoffRequest`, `HandoffResult`, `EvidenceRecord`, `TrustLevel`) and `governance` (`evaluate_policy`, `PolicyCheckRequest`, `RiskLevel`).
-- `infrastructure/`: `ToolGateway`, `StateStore`, and `AuditLogger`.
-- `config/`: Agent configurations (`growth.yaml`, `delivery.yaml`).
+- `agents/finance_compliance/`: Finance & Compliance agent (`FinanceComplianceAgent`), ERP accounting (`erp_accounting.py`), bounded financial delegation (`delegation.py`), and ledger/invoice/payment/compliance tools.
+- `agents/fraud_disputes/`: Fraud & Disputes Specialist agent (`FraudDisputesAgent`), dispute lifecycle (`disputes.py`), and read-only inspection/hold tools.
+- `company/`: Authoritative `CompanyOrchestrator` (`orchestrator.py`), company-level LangGraph `StateGraph` (`graph.py`), 30-day `CompanyRuntime` (`runtime.py`), durable `EventLifecycleStore` (`events.py`), ablation (`ablation.py`), dashboard (`dashboard.py`), and report (`report.py`).
+- `contracts/`: Shared `handoff` (`HandoffRequest`, `HandoffResult`, `EvidenceRecord`, `TrustLevel`), `governance` (`BoardAuthorizationService`, `REGISTERED_BOARD_MEMBERS`, `EscalationPolicyMatrix`), and `outcomes` (`WorkflowOutcome`, `WorkflowStatus`).
+- `infrastructure/`: Centralized `ToolGateway` (with canonical callable registry), SQLite `StateStore`, SHA-256 hash-chained `AuditLogger`, and `OfflinePolicy`.
+- `simulation/`: `SimulationClock`, `ModelBudgetTracker`, 7 offline adapters (`adapters.py`), and seeded reactive `CustomerPersona`/`SupplierPersona` (`personas.py`).
+- `config/`: Agent and company configurations (`company.yaml`, `growth.yaml`, `delivery.yaml`).
 - `tests/`: Unit, workflow, and integration tests.
 
 ## Delivery Agent Architecture
@@ -42,6 +46,7 @@ flowchart TD
 ```powershell
 .\.venv\Scripts\Activate.ps1
 .\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe run_competition_sim.py
 ```
 
 ### Running Growth -> Delivery End-to-End

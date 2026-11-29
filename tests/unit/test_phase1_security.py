@@ -189,7 +189,12 @@ def test_trust_inheritance_and_explicit_promotion() -> None:
     assert summary.trust_level == TrustLevel.UNTRUSTED
     assert raw_pdf.reference_id in summary.parent_evidence_ids
 
-    promoted = promote_evidence_trust(summary, authoritative_source="internal_erp", verifier="finance_audit")
+    promoted = promote_evidence_trust(
+        summary,
+        authoritative_source="ledger_store",
+        verifier="finance_audit",
+        authoritative_ref="audit-ref-001",
+    )
     assert promoted.trust_level == TrustLevel.TRUSTED
     assert summary.reference_id in promoted.parent_evidence_ids
     assert promoted.verified_by == "finance_audit"
